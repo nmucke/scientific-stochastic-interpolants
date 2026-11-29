@@ -140,7 +140,9 @@ for stage in ${STAGES:-cache d1_smoke short_smoke long_smoke budget d1}; do
     run $stage
     M=${MAP_SMOKE:-$SCRATCH/results_itomap/phase0/smoke_ckpt/itomap_smoke_ito_1445467}
     out=$ARR/smoke/map_$SLURM_JOB_ID
-    for m in d3 d4; do
+    # D3/D4 need an Ito map; flow-map smoke checkpoints skip them.
+    smoke_modes="d3 d4"; case $(basename $M) in *flow*) smoke_modes="" ;; esac
+    for m in $smoke_modes; do
       $PY $EXP/map_spread_diagnostics.py $m --checkpoint-dir $M --data-cache $CACHE --val-ids 160 162 --origins 5 \
         --ensemble 4 --budgets 4 2 1 --arrays-dir $out/$m --output $out/$m.json
     done
