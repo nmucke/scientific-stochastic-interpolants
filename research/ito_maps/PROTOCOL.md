@@ -122,3 +122,10 @@ re-creations, not the original runs.
   parameters for the maps, 4.26M for the SI. Everything else in this protocol
   is unchanged. Results on 64×64 are development results; headline claims are
   confirmed at 128×128.
+- 2026-11-29: reporting conventions fixed for all packages. CRPS, RMSE and
+  spreads are reported in **normalised** units (as `evaluate_model` and the
+  WP1 scripts compute them); multiply by the dataset std (3.08599 at 64×64)
+  for physical units, which the JSON outputs also store. Ratios, rank
+  fractions and budget shares are unit-free. The spread–skill ratio is the
+  **pooled** RMS ratio √((E+1)/E)·√(mean spread²)/√(mean error²) over cases,
+  not the case-mean of per-case ratios (which runs 8–10% higher).
