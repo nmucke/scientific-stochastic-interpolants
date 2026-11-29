@@ -135,6 +135,10 @@ for stage in ${STAGES:-cache d1_smoke short_smoke long_smoke budget d1}; do
   plots)
     run $stage
     $PY $EXP/plot_phase0.py --results $RES ;;
+  summary)
+    # Phase 0 package summary from the JSONs (CPU only; CASE=ns64).
+    run $stage
+    $PY $EXP/summarize_phase0_64.py --results $RES ;;
   map_smoke)
     # Code test of the map paths (not a result). MAP_SMOKE: a smoke map checkpoint of this case.
     run $stage
