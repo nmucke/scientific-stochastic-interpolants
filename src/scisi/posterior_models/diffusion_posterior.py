@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import tqdm
 
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,7 @@ class DiffusionPosterior(BasePosterior):
         likelihood_model: nn.Module,
         diffusion_term: Optional[Callable] = None,
         resample: bool = True,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """
         Initialize diffusion posterior.
@@ -41,12 +43,17 @@ class DiffusionPosterior(BasePosterior):
         Args:
             model: Model.
             likelihood_model: Likelihood model.
+            diffusion_term: Diffusion term.
+            resample: Kept for backward-compatible signatures (unused).
+            forecast_correction: Optional :class:`BaseCorrector` applied in
+                :meth:`_post_sample`. Defaults to ``None``.
         """
         super(DiffusionPosterior, self).__init__(
             model=model,
             likelihood_model=likelihood_model,
             diffusion_term=diffusion_term,
             gaussian_base=True,
+            forecast_correction=forecast_correction,
         )
 
     def _one_step(

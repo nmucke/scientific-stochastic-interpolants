@@ -11,10 +11,12 @@ gain of the sample covariance of the ``f_i`` in one group, ``K_q`` the gain of t
 transition noise ``Q_hat`` (what the sampler already applies), ``e_i ~ N(0, R)``.
 Do NOT use ``y - H x'_i`` as the innovation (note, section 2).
 
-Use ``posterior.sample_trajectory(..., forecast_correction=corr)`` (that call only)
-or ``posterior.forecast_correction = corr`` (every ``sample`` call): the hook runs in
-``BasePosterior.sample`` after ``_post_sample``, before the new state is appended.
-:meth:`ForecastCorrection.correct` applies the update alone.
+Pass ``forecast_correction=corr`` to the posterior constructor (or configure it
+under ``posterior_model.forecast_correction`` for ``hydra.utils.instantiate``),
+set ``posterior.forecast_correction = corr``, or pass it per rollout via
+``posterior.sample_trajectory(..., forecast_correction=corr)``. The correction
+runs inside ``BasePosterior._post_sample``, before the new state is appended to
+``field_history``. :meth:`ForecastCorrection.correct` applies the update alone.
 
 Model (standardised) units throughout; ``H``, ``R`` are the likelihood's
 ``obs_operator`` / ``original_variance``. The online ``Q_hat`` reuses ``f_i``, which
@@ -43,6 +45,7 @@ from typing import Any, Callable, Optional, Sequence, Union
 import torch
 
 from scisi.particle_filter.enkf import gaspari_cohn
+from scisi.posterior_models.base_corrector import BaseCorrector
 
 logger = logging.getLogger(__name__)
 Tensor = torch.Tensor
@@ -364,7 +367,8 @@ class ForecastCorrectionConfig:
     """Settings of the forecast-residual correction.
 
     Attributes:
-        enabled: Master switch. ``False`` (default): bit-for-bit no-op.
+        enabled: Master switch. ``True`` (default); set ``False`` for a
+            bit-for-bit no-op.
         forecast_num_steps: Steps of the forecasts ``f_i`` (and ``f'_i``). ``None``:
             the sampler's ``num_steps`` (D-Flow: ``ode_steps``). Few steps give
             approximate prior draws; check their spread against a full-step run.
@@ -396,7 +400,7 @@ class ForecastCorrectionConfig:
             a run. ``None``: the global stream, after the guided sample.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     forecast_num_steps: Optional[int] = None
     forecast_stepper: Optional[Callable] = None
     localisation: Optional[CoordinateLocalisation] = None
@@ -510,11 +514,12 @@ def group_slices(n: int, group_size: Optional[int]) -> list[slice]:
     return [slice(a, b) for a, b in zip(starts, starts[1:] + [n])]
 
 
-class ForecastCorrection:
+class ForecastCorrection(BaseCorrector):
     """The forecast-residual correction (module docstring)::
 
-        corr = ForecastCorrection(ForecastCorrectionConfig(enabled=True, ...))
-        traj = posterior.sample_trajectory(..., forecast_correction=corr)
+        corr = ForecastCorrection(gain_scale=1.0, q_source="online")
+        posterior = FlowMatchingPosterior(..., forecast_correction=corr)
+        traj = posterior.sample_trajectory(...)
         corr.diagnostics.lag1_autocorrelation()
 
     ``diagnostics`` is reset by ``sample_trajectory``, which also sets
@@ -566,7 +571,7 @@ class ForecastCorrection:
     def apply(self, posterior: Any, base: Tensor, prev_history: Tensor, observations: Tensor,
               num_steps: int, stepper: Callable, field_cond: Optional[Tensor] = None,
               pars_cond: Optional[Tensor] = None, batch_size: int = 128) -> Tensor:
-        """Correct the guided sample ``base`` (hook of ``BasePosterior.sample``).
+        """Correct the guided sample ``base`` (called from ``BasePosterior._post_sample``).
 
         ``prev_history`` is the history before the new state is appended.
         """

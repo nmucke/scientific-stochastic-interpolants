@@ -99,6 +99,7 @@ import torch.nn as nn
 
 from scisi.likelihood_models.observation_operators import ObservationOperator
 from scisi.models.diffusion_model import DenoiseDiffusionModel
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,7 @@ class SurgePosteriorBase(BasePosterior):
         likelihood_model: Optional[nn.Module] = None,
         diffusion_term: Optional[Callable] = None,
         gaussian_base: bool = True,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """Initialise the SURGE posterior.
 
@@ -158,6 +160,7 @@ class SurgePosteriorBase(BasePosterior):
             likelihood_model=likelihood_model if likelihood_model is not None else nn.Identity(),
             diffusion_term=diffusion_term,
             gaussian_base=gaussian_base,
+            forecast_correction=forecast_correction,
         )
         self.obs_operator = obs_operator
         self.variance = float(variance)
@@ -425,6 +428,7 @@ class SurgePosteriorBase(BasePosterior):
         base: torch.Tensor,
         observations: torch.Tensor,
         field_history: torch.Tensor,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Final resample so the returned ensemble is an equal-weight posterior."""
         base, field_history = self._maybe_resample(
@@ -499,6 +503,7 @@ class SurgeFlowMatchingPosterior(SurgePosteriorBase):
         ess_threshold: float = 0.5,
         likelihood_model: Optional[nn.Module] = None,
         diffusion_term: Optional[Callable] = None,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         super().__init__(
             model=model,
@@ -509,6 +514,7 @@ class SurgeFlowMatchingPosterior(SurgePosteriorBase):
             likelihood_model=likelihood_model,
             diffusion_term=diffusion_term,
             gaussian_base=True,  # FM: N(0, I) init, anchor a0 = 0.
+            forecast_correction=forecast_correction,
         )
 
     def _denoise(
@@ -585,6 +591,7 @@ class SurgeLiftedFlowMatchingPosterior(SurgeFlowMatchingPosterior):
         variance: float = 0.05,
         ess_threshold: float = 0.5,
         likelihood_model: Optional[nn.Module] = None,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         if diffusion_term is None:
             raise ValueError(
@@ -598,6 +605,7 @@ class SurgeLiftedFlowMatchingPosterior(SurgeFlowMatchingPosterior):
             ess_threshold=ess_threshold,
             likelihood_model=likelihood_model,
             diffusion_term=diffusion_term,
+            forecast_correction=forecast_correction,
         )
         # (lifted drift, raw velocity, score) at the current chunk's (x_k, t).
         self._cache: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -683,6 +691,7 @@ class SurgeStochasticInterpolantPosterior(SurgePosteriorBase):
         likelihood_model: Optional[nn.Module] = None,
         diffusion_term: Optional[Callable] = None,
         si_denoiser: str = "velocity",
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         if si_denoiser not in SI_DENOISERS:
             raise ValueError(f"si_denoiser must be one of {SI_DENOISERS}, got {si_denoiser!r}")
@@ -695,6 +704,7 @@ class SurgeStochasticInterpolantPosterior(SurgePosteriorBase):
             likelihood_model=likelihood_model,
             diffusion_term=diffusion_term,
             gaussian_base=False,  # SI: point-mass delta_{x0} init.
+            forecast_correction=forecast_correction,
         )
         self.si_denoiser = si_denoiser
 

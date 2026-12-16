@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 import tqdm
 
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
 from scisi.sampling.sde_solvers import euler_maruyama_step, heun_step
 
@@ -71,6 +72,7 @@ class FlowMatchingPosterior(BasePosterior):
         likelihood_model: nn.Module,
         diffusion_term: Optional[Callable] = None,
         drift_time_shift: float = 0.0,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """
         Initialize the flow-matching posterior.
@@ -86,6 +88,8 @@ class FlowMatchingPosterior(BasePosterior):
                 ``dt`` (see :class:`BasePosterior`). ``0.0`` (default) is the
                 current left-endpoint Euler; ``1.0`` recovers the bespoke FM/DM
                 right-endpoint convention, ``0.5`` the midpoint.
+            forecast_correction: Optional :class:`BaseCorrector` applied in
+                :meth:`_post_sample`. Defaults to ``None``.
         """
         # The base class would try ``model.interpolation.gamma`` /
         # ``model.diffusion_term`` for a None diffusion, neither of which exists
@@ -103,6 +107,7 @@ class FlowMatchingPosterior(BasePosterior):
             diffusion_term=resolved_diffusion,
             gaussian_base=True,
             drift_time_shift=drift_time_shift,
+            forecast_correction=forecast_correction,
         )
 
         # SPEC assert (a): FM init needs no Phi_0^obs reweighting; the source
