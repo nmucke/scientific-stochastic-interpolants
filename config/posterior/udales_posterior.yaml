@@ -17,7 +17,8 @@ likelihood_model:
   # _target_: scisi.likelihood_models.gaussian_likelihood.FlowdasGaussianLikelihood
   variance: 0.0025
   ensemble_size: 25
-  correct_likelihood_score: true
+  likelihood_mode: inflated  # inflated, inflated_shared, or dps_jacobian_free
+  model_class: si
   # interpolant:
   #   # _target_: scisi.models.interpolations.QuadraticStochasticInterpolation
   #   _target_: scisi.models.interpolations.LinearStochasticInterpolation

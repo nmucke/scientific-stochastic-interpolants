@@ -15,8 +15,12 @@ obs_operator:
   #   start_grid: 0
 
 likelihood_model:
-  _target_: scisi.likelihood_models.gaussian_likelihood.MultivariateGaussianLikelihood
+  _target_: scisi.likelihood_models.gaussian_likelihood.InterpolantGaussianLikelihood
   variance: 0.0025
+  likelihood_mode: inflated
+  model_class: si
 
 posterior_model:
   _target_: scisi.posterior_models.stochastic_interpolant_posterior.StochasticInterpolantPosterior
+  resample: false
+  forecast_correction: null

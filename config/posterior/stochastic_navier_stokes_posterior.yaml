@@ -26,8 +26,21 @@ likelihood_model:
   # _target_: scisi.likelihood_models.gaussian_likelihood.FlowdasGaussianLikelihood
   variance: 0.0025
   ensemble_size: 25
-  correct_likelihood_score: true
+  likelihood_mode: inflated_shared  # inflated, inflated_shared, or dps_jacobian_free
+  jacobian_refresh_every: 5  # refresh the Jacobian every k assimilation steps (1 = every step)
+  model_class: si
+  jacobian_damping: 0.9  # damping factor for the Jacobian (1 = no damping)
 
 posterior_model:
   _target_: scisi.posterior_models.stochastic_interpolant_posterior.StochasticInterpolantPosterior
-  resample: true
+  resample: false
+  forecast_correction: null
+  # forecast_correction:
+  #   _target_: scisi.posterior_models.forecast_correction.ForecastCorrection
+  #   gain_scale: 1.0
+  #   q_source: online
+  #   localisation:
+  #     _target_: scisi.posterior_models.forecast_correction.grid_localisation
+  #     shape: [1, 128, 128]
+  #     radius: 10.0
+  #     periodic: true

@@ -1,0 +1,27 @@
+# Settings for scripts/posterior.py. Pick a posterior preset with posterior=<name>, e.g.
+#   python scripts/posterior.py posterior=flow_matching_stochastic_navier_stokes_posterior
+#   python scripts/posterior.py posterior=udales_posterior pre_trained_model.name=my_run
+defaults:
+  # - posterior: flow_matching_stochastic_navier_stokes_posterior
+  - posterior: stochastic_navier_stokes_posterior
+  - _self_
+
+# Assimilation
+seed: 42
+num_physical_steps: 25  # trajectory length, including the conditioning history
+ensemble_size: 16  # ensemble members
+batch_size: 16  # members evaluated per forward batch
+test_sample_index: 0  # which test trajectory to assimilate
+num_steps: 100  # pseudo-time steps per assimilated physical step
+assimilate_every: 1  # assimilate every k physical steps (1 = every step)
+ode_stepper: scisi.sampling.ode_solvers.euler_step  # flow matching ODE
+sde_stepper: scisi.sampling.sde_solvers.euler_maruyama_step  # SI, FM-SDE, diffusion
+mixed_precision: false  # bf16 sampling on GPU
+
+# Output
+figure_dir: figures/${pre_trained_model.project}/${pre_trained_model.name}/posterior
+show_plots: false
+
+# Changes to the run's saved config, e.g.
+#   +run_overrides.test_data.paths=[data/knmi/]
+run_overrides: {}
