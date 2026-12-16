@@ -44,3 +44,14 @@ posterior_model:
   #     shape: [1, 128, 128]
   #     radius: 10.0
   #     periodic: true
+  ancestor_smoothing: null
+  # ancestor_smoothing:
+  #   _target_: scisi.posterior_models.ancestor_smoothing.AncestorSmoothing
+  #   shift_form: letks
+  #   s_model: online_cov
+  #   forecast_num_steps: null
+  #   localisation:
+  #     _target_: scisi.posterior_models.forecast_correction.grid_localisation
+  #     shape: [1, 128, 128]
+  #     radius: 10.0
+  #     periodic: true

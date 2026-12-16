@@ -8,6 +8,7 @@ import tqdm
 
 from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
+from scisi.posterior_models.base_smoother import BaseSmoother
 from scisi.sampling.sde_solvers import euler_maruyama_step, heun_step
 
 # Pseudo-time below which the guidance correction is switched off. The
@@ -46,6 +47,7 @@ class StochasticInterpolantPosterior(BasePosterior):
         diffusion_term: Optional[Callable] = None,
         resample: bool = False,
         forecast_correction: Optional[BaseCorrector] = None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> None:
         """
         Initialize stochastic interpolant posterior.
@@ -60,6 +62,8 @@ class StochasticInterpolantPosterior(BasePosterior):
                 paper method).
             forecast_correction: Optional :class:`BaseCorrector` applied in
                 :meth:`_post_sample`. Defaults to ``None``.
+            ancestor_smoothing: Optional :class:`BaseSmoother` applied in
+                :meth:`_pre_sample`. Defaults to ``None``.
         """
         self.resample = resample
         super(StochasticInterpolantPosterior, self).__init__(
@@ -68,6 +72,7 @@ class StochasticInterpolantPosterior(BasePosterior):
             diffusion_term=diffusion_term,
             gaussian_base=False,
             forecast_correction=forecast_correction,
+            ancestor_smoothing=ancestor_smoothing,
         )
 
         self.counter = 0

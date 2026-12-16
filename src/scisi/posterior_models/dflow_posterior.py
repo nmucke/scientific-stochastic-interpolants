@@ -53,6 +53,7 @@ import torch.utils.checkpoint
 
 from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
+from scisi.posterior_models.base_smoother import BaseSmoother
 from scisi.sampling.sde_solvers import euler_maruyama_step
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class DFlowPosterior(BasePosterior):
         guidance_scale: float = 1.0,
         variance: float = 0.05,
         forecast_correction: Optional[BaseCorrector] = None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> None:
         """Initialize the D-Flow SGLD posterior.
 
@@ -134,6 +136,10 @@ class DFlowPosterior(BasePosterior):
                 not a source-inference, hyperparameter). Kept for wiring symmetry.
             variance: Unused in the loss (see ``likelihood_model``); kept for
                 interface symmetry.
+            forecast_correction: Optional :class:`BaseCorrector` applied in
+                :meth:`_post_sample`. Defaults to ``None``.
+            ancestor_smoothing: Optional :class:`BaseSmoother` applied in
+                :meth:`_pre_sample`. Defaults to ``None``.
         """
         # FM-ODE is deterministic; force g = 0 and the N(0, I) source init.
         super(DFlowPosterior, self).__init__(
@@ -142,6 +148,7 @@ class DFlowPosterior(BasePosterior):
             diffusion_term=lambda t: torch.zeros_like(t),
             gaussian_base=True,
             forecast_correction=forecast_correction,
+            ancestor_smoothing=ancestor_smoothing,
         )
         self.num_optim_steps = int(num_optim_steps)
         self.step_size = float(step_size)
@@ -282,6 +289,40 @@ class DFlowPosterior(BasePosterior):
 
         # FM source N(0, I) init (gaussian_base); independent latent per member.
         base = torch.randn_like(field_history[..., 0]) if base is None else base
+
+        # Pre-sampling hook (runs ``self.ancestor_smoothing`` if enabled), at
+        # the same point as ``BasePosterior.sample``: before the pSGLD rollout
+        # so ``fixed_input`` reads the smoothed ``field_history``. Move inputs
+        # to ``self.device`` when a smoother is active (matching
+        # ``BasePosterior.sample``) and restore original devices afterward.
+        has_smoother = self.ancestor_smoothing is not None and getattr(
+            self.ancestor_smoothing, "enabled", True
+        )
+        fh_orig_device = field_history.device
+        base_orig_device = base.device
+        base, field_history = self._pre_sample(
+            base=base.to(self.device) if has_smoother else base,
+            observations=observations,
+            field_history=(
+                field_history.to(self.device) if has_smoother else field_history
+            ),
+            num_steps=num_steps,
+            stepper=stepper,
+            field_cond=(
+                field_cond.to(self.device)
+                if has_smoother and field_cond is not None
+                else field_cond
+            ),
+            pars_cond=(
+                pars_cond.to(self.device)
+                if has_smoother and pars_cond is not None
+                else pars_cond
+            ),
+            batch_size=batch_size,
+        )
+        if has_smoother:
+            base = base.to(base_orig_device)
+            field_history = field_history.to(fh_orig_device)
 
         out = torch.empty_like(base)
 
