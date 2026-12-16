@@ -7,6 +7,7 @@ data/weather/
 data/udales/
 data/udales_old/
 data/stochastic_navier_stokes/
+data/lorenz96/
 data/xie_and_castro/
 data/KTH/
 *.npz
@@ -66,7 +67,7 @@ multirun/
 paper_experiments/results/states/
 
 # Persistent XLA compile cache (run_ns_reference.sh)
-.jax_cache/
+.jax_cache*/
 
 # manuscript
 manuscript/

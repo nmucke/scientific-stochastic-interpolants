@@ -38,7 +38,8 @@ target is the true posterior -- independent of which guidance is plugged in.
       injection weight -- so ``w grad_x G`` is exactly the plugged method's guided
       drift and the combo proposal IS that method's guided SDE (paper's
       ``Sigma grad_x G``). ``w`` = FlowDAS's ``zeta`` (via ``sde_weight``), SDA's
-      ``g^2``, ... ; the standalone-DPS ``SurgePosterior`` uses ``w = guidance_scale``.
+      ``g^2``, ... ; the standalone-DPS ``SurgePosterior`` uses the paper's
+      ``w = guidance_scale * g^2`` (``Sigma = g^2``).
 
     Reweight (incremental log-weight, Eq. 6 / Alg. 1), with u = (w / g) grad_x G
     (= Sigma^{-1/2} times the added drift w grad_x G):
@@ -96,7 +97,7 @@ from typing import Callable, Optional
 import torch
 import torch.nn as nn
 
-from scisi.likelihood_models.observation_operators import LinearObservationOperator
+from scisi.likelihood_models.observation_operators import ObservationOperator
 from scisi.models.diffusion_model import DenoiseDiffusionModel
 from scisi.posterior_models.base_posterior import BasePosterior
 
@@ -110,11 +111,15 @@ class SurgePosteriorBase(BasePosterior):
 
     #: ``"fm"`` or ``"si"`` -- set by the concrete subclass (informational).
     model_class: str = "fm"
+    #: SMC resampling permutes members inside ``sample``, so the forecast
+    #: correction's member <-> parent pairing does not hold (and the SMC weights
+    #: already target the filtering posterior).
+    supports_forecast_correction: bool = False
 
     def __init__(
         self,
         model: nn.Module,
-        obs_operator: LinearObservationOperator,
+        obs_operator: ObservationOperator,
         variance: float = 0.05,
         guidance_scale: float = 1.0,
         ess_threshold: float = 0.5,
@@ -129,7 +134,8 @@ class SurgePosteriorBase(BasePosterior):
                 or SI ``FollmerStochasticInterpolant``). Exposes ``.drift``,
                 ``.score`` (FM) / ``.interpolation.score_from_velocity`` (SI) and
                 ``.interpolation``.
-            obs_operator: Linear observation operator ``H``.
+            obs_operator: Observation operator ``h`` (linear or nonlinear; the reward
+                and DPS guidance use ``h(xhat_1)`` and autograd through it).
             variance: Observation-noise variance ``sigma^2`` (``R = sigma^2 I``).
                 Defines the SMC reward ``R = log p(y | x)``, so it MUST match the
                 true observation noise.
@@ -487,7 +493,7 @@ class SurgeFlowMatchingPosterior(SurgePosteriorBase):
     def __init__(
         self,
         model: nn.Module,
-        obs_operator: LinearObservationOperator,
+        obs_operator: ObservationOperator,
         variance: float = 0.05,
         guidance_scale: float = 1.0,
         ess_threshold: float = 0.5,
@@ -551,13 +557,117 @@ class SurgeFlowMatchingPosterior(SurgePosteriorBase):
         return {"drift": prior_drift}
 
 
+class SurgeLiftedFlowMatchingPosterior(SurgeFlowMatchingPosterior):
+    """SURGE on OUR DM-SDE sampler: FM velocity prior lifted to an SDE.
+
+    ``SURGE (DM-SDE)``. The prior is the trained ``FlowMatchingModel`` (its
+    ``drift`` is the raw velocity ``v``) run as the reverse SDE of
+    :class:`~scisi.posterior_models.flow_matching_posterior.FlowMatchingPosterior`
+    with the endpoint-vanishing ``g_tau = c sqrt(alpha beta)``:
+
+        b(x_k) = v + 1/2 g^2 s,   s = score_from_velocity(x, v, a0 = 0),
+
+    exactly the ``prior_drift`` of ``FlowMatchingPosterior._one_step``. (The
+    parent class assumes a ``DenoiseDiffusionModel`` whose drift already carries
+    the lift; a bare FM velocity would drop the ``1/2 g^2 s`` term and break the
+    marginal.) The guidance is our ``InterpolantGaussianLikelihood`` fed the raw
+    velocity and score, injected with ``w_tau = a_tau + 1/2 g^2`` (the base-class
+    fallback weight), so the SURGE proposal IS our DM-SDE guided SDE; SURGE adds
+    only the Girsanov reweighting and ESS resampling. As in our posterior, no
+    guidance is applied before ``tau = MIN_TIME`` (the first node, ``tau = 0``).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        obs_operator: ObservationOperator,
+        diffusion_term: Callable,
+        variance: float = 0.05,
+        ess_threshold: float = 0.5,
+        likelihood_model: Optional[nn.Module] = None,
+    ) -> None:
+        if diffusion_term is None:
+            raise ValueError(
+                "SurgeLiftedFlowMatchingPosterior needs the DM-SDE diffusion "
+                "schedule g_tau (SURGE is undefined for the g = 0 FM-ODE)."
+            )
+        super().__init__(
+            model=model,
+            obs_operator=obs_operator,
+            variance=variance,
+            ess_threshold=ess_threshold,
+            likelihood_model=likelihood_model,
+            diffusion_term=diffusion_term,
+        )
+        # (lifted drift, raw velocity, score) at the current chunk's (x_k, t).
+        self._cache: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+
+    def _prior_drift(self, x, t, field_history, field_cond, pars_cond) -> torch.Tensor:
+        velocity = self.model.drift(x, t, field_history, field_cond, pars_cond).detach()
+        t_expanded = (
+            t.reshape(t.shape[0], *([1] * (x.dim() - 1))) if t.dim() < x.dim() else t
+        )
+        score = self.interpolation.score_from_velocity(
+            x=x, v=velocity, t=t_expanded, a0=torch.zeros_like(x)
+        )
+        g = self.diffusion_term(t)
+        lifted = velocity + 0.5 * g**2 * score
+        self._cache = (lifted, velocity, score)
+        return lifted
+
+    def _denoise(self, x, t, field_history, field_cond, pars_cond, velocity=None):
+        # ``velocity`` is only ever the caller's ``prior_drift`` at the same
+        # (x_k, t) (reuse path). That is the LIFTED drift here, so use the cached
+        # score instead of inverting it; otherwise recompute from the network.
+        if velocity is not None and self._cache is not None and velocity is self._cache[0]:
+            t_c = torch.clamp(t, min=MIN_TIME, max=1.0 - MIN_TIME)
+            t_grid = t_c.reshape(t_c.shape[0], *([1] * (x.dim() - 1))) if t_c.dim() < x.dim() else t_c
+            beta = self.interpolation.beta(t_grid)
+            sigma = self.interpolation.sigma(t_grid)
+            return (x + sigma**2 * self._cache[2]) / beta
+        return super()._denoise(x, t, field_history, field_cond, pars_cond, velocity=None)
+
+    def _lik_kwargs(self, x, t, field_history, field_cond, pars_cond, prior_drift) -> dict:
+        # Our FM-path likelihood takes the RAW velocity and the recovered score
+        # (exactly what FlowMatchingPosterior._one_step passes).
+        assert self._cache is not None and prior_drift is self._cache[0]
+        return {"drift": self._cache[1], "score": self._cache[2]}
+
+    def _compute_guidance(self, x, t, observations, field_history, field_cond,
+                          pars_cond, dt, prior_drift):
+        if float(t.reshape(-1)[0]) < MIN_TIME:
+            # Match FlowMatchingPosterior: unguided first node (tau = 0).
+            return torch.zeros_like(x), None
+        return super()._compute_guidance(
+            x, t, observations, field_history, field_cond, pars_cond, dt, prior_drift
+        )
+
+
+#: Denoisers of :class:`SurgeStochasticInterpolantPosterior` (``si_denoiser``).
+SI_DENOISERS = ("velocity", "follmer")
+
+
 class SurgeStochasticInterpolantPosterior(SurgePosteriorBase):
     """SURGE on a stochastic-interpolant prior (source ``delta_{x0}``, ``a0 = x0``).
 
-    Reward denoiser: SI Tweedie ``xhat_1 = (x + sigma^2 s - alpha x0) / beta`` with
-    the score ``s`` recovered from the trained SI velocity ``b_theta`` via
-    ``interpolation.score_from_velocity`` (anchor ``a0 = x0``). Plug any SI
-    observation-score approximation (``FlowdasGaussianLikelihood``,
+    Reward denoiser ``xhat_1 = E[x_1 | x_t]`` from the trained SI drift ``b_theta``
+    (anchor ``a0 = x0``), chosen by ``si_denoiser``:
+
+    * ``"velocity"`` (default, the historical behaviour, bitwise unchanged): SI
+      Tweedie ``xhat_1 = (x + sigma^2 s - alpha x0) / beta`` with the score from
+      ``interpolation.score_from_velocity(v=b_theta)``. That identity is for the
+      path VELOCITY; ``b_theta`` is the Follmer drift, which differs from it by the
+      score term, so this divides by ``beta a_tau`` where ``beta (a_tau + 1/2
+      gamma^2)`` is right and ``xhat_1`` is biased.
+    * ``"follmer"``: the exact inversion of the Follmer drift, as
+      ``InterpolantGaussianLikelihood._source_mean_si`` and
+      ``FollmerStochasticInterpolant._prior_score``: ``xhat_1 = (x - alpha x0 -
+      mu_s) / beta`` with ``mu_s = -gamma^2 t A_tau (beta b - c_tau)``,
+      ``A_tau = 1 / (t gamma (beta' gamma - beta gamma'))``,
+      ``c_tau = beta' x + (beta alpha' - beta' alpha) x0`` and ``gamma`` the
+      interpolation's own (native) gamma. Exact for an exact drift.
+
+    Plug any SI observation-score approximation (``FlowdasGaussianLikelihood``,
     ``SDALikelihood(model_class='si')``, ...) as ``likelihood_model``.
     """
 
@@ -566,13 +676,16 @@ class SurgeStochasticInterpolantPosterior(SurgePosteriorBase):
     def __init__(
         self,
         model: nn.Module,
-        obs_operator: LinearObservationOperator,
+        obs_operator: ObservationOperator,
         variance: float = 0.05,
         guidance_scale: float = 1.0,
         ess_threshold: float = 0.5,
         likelihood_model: Optional[nn.Module] = None,
         diffusion_term: Optional[Callable] = None,
+        si_denoiser: str = "velocity",
     ) -> None:
+        if si_denoiser not in SI_DENOISERS:
+            raise ValueError(f"si_denoiser must be one of {SI_DENOISERS}, got {si_denoiser!r}")
         super().__init__(
             model=model,
             obs_operator=obs_operator,
@@ -583,6 +696,7 @@ class SurgeStochasticInterpolantPosterior(SurgePosteriorBase):
             diffusion_term=diffusion_term,
             gaussian_base=False,  # SI: point-mass delta_{x0} init.
         )
+        self.si_denoiser = si_denoiser
 
     def _denoise(
         self,
@@ -593,19 +707,27 @@ class SurgeStochasticInterpolantPosterior(SurgePosteriorBase):
         pars_cond: Optional[torch.Tensor],
         velocity: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """SI Tweedie denoiser xhat_1 = (x + sigma^2 s - alpha x0) / beta."""
+        """``E[x_1 | x_t]`` from the SI drift (``si_denoiser``, class docstring)."""
         t = torch.clamp(t, min=MIN_TIME, max=1.0 - MIN_TIME)
         t_grid = t.reshape(t.shape[0], *([1] * (x.dim() - 1))) if t.dim() < x.dim() else t
-        alpha = self.interpolation.alpha(t_grid)
-        beta = self.interpolation.beta(t_grid)
-        sigma = self.interpolation.sigma(t_grid)
+        interp = self.interpolation
+        alpha = interp.alpha(t_grid)
+        beta = interp.beta(t_grid)
         a0 = field_history[..., -1]  # SI anchor x0
         v = (
             velocity
             if velocity is not None
             else self.model.drift(x, t, field_history, field_cond, pars_cond)
         )
-        score = self.interpolation.score_from_velocity(x=x, v=v, t=t_grid, a0=a0)
+        if self.si_denoiser == "follmer":
+            gamma = interp.gamma(t_grid)
+            beta_diff = interp.beta_diff(t_grid)
+            A = 1.0 / (t_grid * gamma * (beta_diff * gamma - beta * interp.gamma_diff(t_grid)))
+            c = beta_diff * x + (beta * interp.alpha_diff(t_grid) - beta_diff * alpha) * a0
+            mu_s = -(gamma**2) * t_grid * A * (beta * v - c)
+            return (x - alpha * a0 - mu_s) / beta
+        sigma = interp.sigma(t_grid)
+        score = interp.score_from_velocity(x=x, v=v, t=t_grid, a0=a0)
         return (x + sigma**2 * score - alpha * a0) / beta
 
     def _lik_kwargs(self, x, t, field_history, field_cond, pars_cond, prior_drift) -> dict:
@@ -644,14 +766,25 @@ class SurgePosterior(SurgeFlowMatchingPosterior):
         return grad.detach(), reward.detach()
 
     def _injection_weight(self, t: torch.Tensor, g: torch.Tensor):
-        """Standalone DPS: scale the raw DPS score by ``guidance_scale`` directly
-        (there is no plugged likelihood to supply an injection weight)."""
-        return self.guidance_scale
+        """Standalone DPS: the paper's proposal drift ``Sigma grad_x G`` (Eq. 4,
+        ``Sigma = g^2``), times ``guidance_scale``.
+
+        ``w = guidance_scale`` alone (the pre-fix value, introduced when the
+        guidance was made pluggable) dropped the ``Sigma = g^2`` factor of the
+        original implementation: the raw ``1/sigma^2`` DPS score then entered
+        the drift unscaled, the Girsanov term ``u = (w/g) grad_x G`` exploded
+        and the SMC weights degenerated to ESS ~ 1 from the first step (even for
+        a linear ``H`` at ``R = 0.01``: collapsed ensemble), and an expanding
+        nonlinear ``h`` drove the single surviving lineage to non-finite values.
+        """
+        return self.guidance_scale * g**2
 
 
 __all__ = [
+    "SI_DENOISERS",
     "SurgePosteriorBase",
     "SurgeFlowMatchingPosterior",
+    "SurgeLiftedFlowMatchingPosterior",
     "SurgeStochasticInterpolantPosterior",
     "SurgePosterior",
 ]

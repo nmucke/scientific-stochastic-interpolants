@@ -48,8 +48,11 @@ from collections.abc import Iterable, Sequence
 from common.runner import ExperimentRunner, RunContext
 from common.paths import FIGURES_ROOT, RESULTS_ROOT, output_path
 from common.seeding import mask_seed, obs_seed
+from common.obs_scenario import scenario_key, states_npz_fields, states_tag
 from results_schema import Case, Method, Metric, ResultRecord, Scenario
 
+from cases.navier_stokes import _ns_pipeline
+from common import forecast_correction as fcw
 from cases.urban import _urban_pipeline
 
 logger = logging.getLogger(__name__)
@@ -151,6 +154,9 @@ METHOD_CONFIG_NAME: dict[Method, str] = {
     Method.SDA: "sda",
     Method.SURGE_SDA: "surge_sda",
     Method.GUIDED_FM_FIG: "guided_fm_fig",
+    # TMPD (boys_tweedie_2024; TMPD.md): non-paper baseline, NOT in URBAN_METHODS,
+    # run only when asked for by name (+urban_methods=["TMPD"]).
+    Method.TMPD: "tmpd",
 }
 
 # Maps a Scenario to its scenario-config name under configs/scenario/.
@@ -164,6 +170,12 @@ SCENARIO_CONFIG_NAME: dict[Scenario, str] = {
     # method YAML needs a matching `sparse_0p78:` row under its `urban:` block or
     # the knob silently falls back to `default`.
     Scenario.SPARSE_0p78: "sparse_0p78",
+    # Nonlinear (arctan) observation of the velocity channels u, v, w at 1/64,
+    # and its LINEAR control (same sensors + noise draws, h = L); opt-in via
+    # +urban_scenarios=[...] (not in URBAN_SCENARIOS). Both reuse the sparse_1p5
+    # hyperparameter rows (`hparam_scenario` in the YAML).
+    Scenario.SPARSE_1p5_ARCTAN_VEL: "sparse_1p5_arctan_vel",
+    Scenario.SPARSE_1p5_VEL: "sparse_1p5_vel",
 }
 
 # Every method that CAN be run for urban -- i.e. has a method config wired above.
@@ -175,7 +187,7 @@ SCENARIO_CONFIG_NAME: dict[Scenario, str] = {
 WIRED_METHODS: frozenset = frozenset(METHOD_CONFIG_NAME)
 
 
-class UrbanRunner(ExperimentRunner):
+class UrbanRunner(fcw.ForecastCorrectionMixin, ExperimentRunner):
     """Runner for the urban airflow case."""
 
     case = Case.URBAN
@@ -209,7 +221,10 @@ class UrbanRunner(ExperimentRunner):
         root = Path(__file__).resolve().parents[2] / "configs" / "scenario"
         for scen in self.scenarios():
             name = SCENARIO_CONFIG_NAME[scen]
-            cfgs[scen.value] = OmegaConf.load(root / f"{name}.yaml")
+            cfgs[scen.value] = _ns_pipeline.apply_nonlinearity_overrides(
+                OmegaConf.load(root / f"{name}.yaml"),
+                strength=self._cfg_get("nonlinearity_strength", None),
+            )
         return cfgs
 
     def _method_cfgs(self) -> dict:
@@ -314,10 +329,12 @@ class UrbanRunner(ExperimentRunner):
 
         fluid_mask = _urban_pipeline.fluid_keep_mask(prior, num_channels, device)
 
+        # Mask + obs-noise seeds: the scenario label, or its `seed_scenario`.
+        seed_label = scenario_key(scen_cfg, "seed_scenario", ctx.scenario.value)
         obs_operator = _urban_pipeline.build_obs_operator(
             scenario_cfg=scen_cfg,
             data_size=data_size,
-            mask_seed=mask_seed(self.case.value, ctx.scenario.value),
+            mask_seed=mask_seed(self.case.value, seed_label),
             fluid_mask=fluid_mask,
         )
 
@@ -328,7 +345,7 @@ class UrbanRunner(ExperimentRunner):
             variance=extra["variance"],
             num_physical_steps=extra["num_physical_steps"],
             obs_noise_seed=obs_seed(
-                self.case.value, ctx.scenario.value, extra["test_index"], ctx.seed
+                self.case.value, seed_label, extra["test_index"], ctx.seed
             ),
             device=device,
             # FOREIGN INITIAL CONDITION (opt-in; None = the truth's own past, the
@@ -365,11 +382,25 @@ class UrbanRunner(ExperimentRunner):
             # guidance scales until its `urban:` blocks are filled. scenario_key is
             # now safe to pass (symmetric with NS, ready for urban tuning).
             case_key=self.case.value,
-            scenario_key=SCENARIO_CONFIG_NAME[ctx.scenario],
+            scenario_key=scenario_key(
+                scen_cfg, "hparam_scenario", SCENARIO_CONFIG_NAME[ctx.scenario],
+                warn=True,
+            ),
             num_steps=ctx.num_steps,
         )
 
         nfe = _urban_pipeline.attach_nfe_counter(model)
+
+        # Forecast-residual correction (case.forecast_correction; default off ->
+        # (None, None) and the run below is unchanged).
+        correction, fc_monitor = self._build_forecast_correction(ctx, data_size, fluid_mask)
+
+        # ENSEMBLE PART (opt-in, +ensemble_part=p +ensemble_parts=P; default off ->
+        # unchanged): this run is part p of P independent sub-ensembles of one cell
+        # (ensemble_size = E/P), merged afterwards by slurm_tmpd/udales_split/merge.py.
+        # The truth, observations and sensors stay keyed on ctx.seed; only the
+        # sampler's RNG is reseeded per part, so the parts draw distinct members.
+        self._part_seed = self._seed_ensemble_part(ctx)
 
         result = _urban_pipeline.run_assimilation(
             posterior=posterior,
@@ -406,7 +437,10 @@ class UrbanRunner(ExperimentRunner):
             # initial condition, scored against the same truth with the same
             # metrics. It is the floor every assimilating method must beat.
             **self._assimilation_schedule(extra["num_physical_steps"]),
+            forecast_correction=correction,
         )
+        if correction is not None:
+            self._write_fc_diagnostics(ctx, correction, fc_monitor, obs_operator)
 
         metrics = _urban_pipeline.compute_metrics(
             result=result,
@@ -436,6 +470,32 @@ class UrbanRunner(ExperimentRunner):
 
         yield from self._metric_rows(ctx, metrics)
 
+    def _seed_ensemble_part(self, ctx):  # type: ignore[no-untyped-def]
+        """Reseed torch for ensemble part ``p`` of ``P``; ``None`` when not split.
+
+        Seed = ``derive_seed("urban_ensemble_part", scenario, test_index, seed, p, P)``
+        (a SHA-256 of the labels, see common.seeding), set right before the
+        rollout, so part p's initial members and every SDE noise draw come from
+        its own stream and differ across parts, trajectories and scenarios.
+        """
+        part = self._cfg_get("ensemble_part", None)
+        if part is None:
+            return None
+        import torch
+
+        from common.seeding import derive_seed
+
+        parts = int(self._cfg_get("ensemble_parts", 1))
+        part = int(part)
+        if not 0 <= part < parts:
+            raise ValueError(f"ensemble_part={part} not in [0, {parts})")
+        seed = derive_seed("urban_ensemble_part", ctx.scenario.value,
+                           int(ctx.extra["test_index"]), int(ctx.seed), part, parts)
+        torch.manual_seed(seed)
+        logger.info("[URBAN] ensemble part %d/%d: E=%d, sampler seed %d",
+                    part, parts, ctx.ensemble_size, seed)
+        return seed
+
     def _assimilation_schedule(self, num_physical_steps: int) -> dict:
         """Resolve the ``run_assimilation`` assimilation-schedule kwargs.
 
@@ -458,9 +518,31 @@ class UrbanRunner(ExperimentRunner):
             "assimilate_from": self._cfg_get("assimilate_from", None),
         }
 
+    # -- forecast-residual correction (FORECAST_CORRECTION.md) ------------- #
+    # _fc_settings / _variant / _write_fc_diagnostics: fcw.ForecastCorrectionMixin.
+
+    def _build_forecast_correction(self, ctx, data_size, fluid_mask):  # type: ignore[no-untyped-def]
+        """``(ForecastCorrection, monitor)`` for this cell, or ``(None, None)``.
+
+        Gaspari-Cohn on the grid (``periodic`` per axis, default not), the four
+        channels of a site at distance 0; straight-line distances (not around
+        buildings). ``mask_obstacles: true`` keeps solid cells at their guided
+        values (zero taper there, and a ``post_update`` for the global gain).
+        Only assimilated steps are corrected.
+        """
+        settings = self._fc_settings()
+        if not fcw.applies_to(settings, ctx.method.value):
+            return None, None
+        periodic = tuple(bool(p) for p in settings.get("periodic") or (False, False))
+        mask = fluid_mask.to(bool).cpu() if settings.get("mask_obstacles", True) else None
+        return fcw.build_correction(
+            settings, case=self.case.value, ctx=ctx, state_shape=data_size,
+            scenario_key=SCENARIO_CONFIG_NAME[ctx.scenario], periodic=periodic, mask=mask,
+        )
+
     # -- record emitters --------------------------------------------------- #
 
-    def _variant(self, method) -> str | None:  # type: ignore[no-untyped-def]
+    def _base_variant(self, method) -> str | None:  # type: ignore[no-untyped-def]
         """Tidy ``variant`` tag: the Ours likelihood-covariance mode (jacfree /
         shared). ``None`` for every single-mode method. Mirrors the NS driver."""
         if method not in OURS_METHODS:
@@ -497,6 +579,21 @@ class UrbanRunner(ExperimentRunner):
                 scenario=ctx.scenario.value,
                 metric=metric.value,
                 value=metrics[key],
+                E=ctx.ensemble_size,
+                M=ctx.num_steps,
+                seed=ctx.seed,
+                nfe=metrics["nfe"],
+                seconds=metrics["seconds"],
+                variant=variant,
+            )
+        # Backward passes per step, only for methods that take them (TMPD).
+        if "vjp" in metrics:
+            yield ResultRecord(
+                case=self.case.value,
+                method=ctx.method.value,
+                scenario=ctx.scenario.value,
+                metric=Metric.VJP.value,
+                value=metrics["vjp"],
                 E=ctx.ensemble_size,
                 M=ctx.num_steps,
                 seed=ctx.seed,
@@ -542,7 +639,9 @@ class UrbanRunner(ExperimentRunner):
             return re.sub(r"[^A-Za-z0-9]+", "_", str(s)).strip("_")
 
         variant = self._variant(ctx.method)
-        var_tag = f"__{variant}" if variant else ""
+        # Nonlinear operator strength c (``__c<c>``; "" for linear) so a c-sweep of
+        # the same scenario does not clobber its states.
+        var_tag = (f"__{variant}" if variant else "") + states_tag(obs_operator)
         path = root / (
             f"{self.case.value}__{_slug(ctx.method.value)}__{_slug(ctx.scenario.value)}"
             f"{var_tag}__seed{ctx.seed}__E{ctx.ensemble_size}_M{ctx.num_steps}.npz"
@@ -562,6 +661,13 @@ class UrbanRunner(ExperimentRunner):
             true_trajectory=_np(result.true_trajectory),            # [1, C, H, W, T]
             observations=_np(truth_obs.observations),
             obs_indices=_np(getattr(obs_operator, "obs_indices", np.empty(0))),
+            **states_npz_fields(
+                obs_operator,
+                hparam_scenario=scenario_key(
+                    self._scenario_cfgs()[ctx.scenario.value], "hparam_scenario",
+                    SCENARIO_CONFIG_NAME[ctx.scenario],
+                ),
+            ),
             nfe_per_step=float(result.nfe_per_step),
             seconds_per_step=float(result.seconds_per_step),
             seconds_total=float(result.seconds_per_step)
@@ -584,6 +690,22 @@ class UrbanRunner(ExperimentRunner):
                 else -1
             ),
             prior_only=int(bool(self._cfg_get("prior_only", False))),
+            # Everything a merge of ensemble parts needs to recompute every metric
+            # without reloading the data: the guard flag (a trip on the last step
+            # leaves no NaN padding), the fluid mask and sensor grid used by
+            # compute_metrics, the backward passes, and the part bookkeeping.
+            diverged=int(bool(getattr(result, "diverged", False))),
+            vjp_per_step=float("nan") if getattr(result, "vjp_per_step", None) is None
+            else float(result.vjp_per_step),
+            fluid_mask=_np(_urban_pipeline.fluid_keep_mask(
+                self._ensure_prior(), int(result.true_trajectory.shape[1]), "cpu"
+            )).astype(bool),
+            obs_indices_on_grid=_np(obs_operator.obs_indices_on_grid).astype(bool),
+            len_field_history=int(self._ensure_prior().len_field_history),
+            ensemble_part=int(self._cfg_get("ensemble_part", -1)
+                              if self._cfg_get("ensemble_part", None) is not None else -1),
+            ensemble_parts=int(self._cfg_get("ensemble_parts", 1) or 1),
+            part_seed=int(-1 if getattr(self, "_part_seed", None) is None else self._part_seed),
             ic_index=int(
                 self._cfg_get("ic_index", -1)
                 if self._cfg_get("ic_index", None) is not None

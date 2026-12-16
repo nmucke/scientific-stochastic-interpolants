@@ -66,6 +66,11 @@ import jax_cfd.base.grids as grids  # noqa: E402
 from cases.navier_stokes._ns_pipeline import AssimResult, TruthAndObs  # noqa: E402
 from scisi.likelihood_models.observation_operators import (  # noqa: E402
     LinearObservationOperator,
+    ObservationOperator,
+    PointwiseObservationOperator,
+)
+from scisi.likelihood_models.physics_observation_operators import (  # noqa: E402
+    VelocityMagnitudeOperator,
 )
 
 logger = logging.getLogger(__name__)
@@ -159,6 +164,53 @@ def _torch_to_np(x: torch.Tensor) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 
 
+def jax_pointwise_g(name: str, z: jnp.ndarray, c: float, eps: float) -> jnp.ndarray:
+    """jax port of ``observation_operators._g_and_dg`` (value only, same defs)."""
+    if name == "identity":
+        return z
+    if name == "arctan":
+        return jnp.arctan(c * z) / c
+    if name == "tanh":
+        return jnp.tanh(c * z) / c
+    if name == "saturating":
+        return z / (1.0 + c * jnp.abs(z))
+    if name == "cubic":
+        return z + c * z**3
+    if name == "square":
+        return c * z**2
+    if name == "abs":
+        return jnp.sqrt(z**2 + eps**2)
+    if name == "exp":
+        return (jnp.exp(c * z) - 1.0) / c
+    raise ValueError(f"Unknown nonlinearity: {name!r}")
+
+
+def jax_velocity_magnitude(
+    field_norm_128: jnp.ndarray,
+    norm_std: float,
+    norm_mean: float,
+    velocity_scale: float,
+    eps: float,
+    domain_length: float,
+) -> jnp.ndarray:
+    """jax port of ``VelocityMagnitudeOperator.speed`` on one ``(H, W)`` field.
+
+    Same conventions: axis 0 = x, axis 1 = y, ``psi_h = omega_h / |k|^2`` (mean
+    mode dropped), ``u = d psi/dy``, ``v = -d psi/dx``, Nyquist derivative zeroed.
+    """
+    N = field_norm_128.shape[-1]
+    omega = field_norm_128.reshape(N, N) * norm_std + norm_mean
+    k1 = jnp.fft.fftfreq(N, domain_length / N) * 2.0 * jnp.pi
+    k1d = k1.at[N // 2].set(0.0) if N % 2 == 0 else k1
+    kx, ky = k1.reshape(N, 1), k1.reshape(1, N)
+    k2 = kx**2 + ky**2
+    inv_k2 = jnp.where(k2 > 0, 1.0 / jnp.where(k2 > 0, k2, 1.0), 0.0)
+    w_h = jnp.fft.fft2(omega)
+    u = jnp.real(jnp.fft.ifft2(1j * k1d.reshape(1, N) * inv_k2 * w_h))
+    v = jnp.real(jnp.fft.ifft2(-1j * k1d.reshape(N, 1) * inv_k2 * w_h))
+    return jnp.sqrt(u**2 + v**2 + eps**2) / velocity_scale
+
+
 class TorchHObservationOperator:
     """jax-callable observation operator wrapping the torch ``H``.
 
@@ -169,17 +221,55 @@ class TorchHObservationOperator:
     The result lives in the SAME normalised observation space as the torch-side
     generative methods, using the exact same obs points / operator matrix.
 
+    NONLINEAR operators are ported to jax with the same definitions as the torch
+    side: ``PointwiseObservationOperator`` -> ``g(L x)`` (``jax_pointwise_g``,
+    ``L`` the inner sensor matrix) and ``VelocityMagnitudeOperator`` -> sensor
+    speed (``jax_velocity_magnitude``). The EnKF / LETKF libraries apply the
+    operator member-wise (``vmap(h)``), so the perturbed-observation EnKF uses
+    the ensemble statistics of ``h(members)`` (statistical linearisation) and the
+    PF weights use the exact nonlinear ``h``; localisation (``obs_coords``) is
+    unchanged. A linear operator takes the original dense ``H @ x`` path
+    (bit-identical).
+
+    APPROXIMATION (speed / ``VelocityMagnitudeOperator``): ``obs_coords`` places
+    each speed sensor at its grid point, so the localized EnKF / LETKF treat
+    speed sensors as POINT observations. The speed is non-local (each sensor
+    sees the whole vorticity field through the Biot-Savart kernel), so the
+    Gaspari-Cohn taper truncates real long-range sensitivities; the localized
+    baselines are an approximation for that scenario (the non-localized EnKF and
+    the PF are not affected).
+
     Two entry points are exposed to match the EnKF base class' expectations:
     ``__call__(u_spectral_256)`` (used by :class:`SpectralEnKF`) and
     ``physical_observation_operator(u_physical_256)`` (used by
     :class:`LocalizedSpectralEnKF`, which works in physical space).
     """
 
-    def __init__(self, obs_operator: LinearObservationOperator):
+    def __init__(self, obs_operator: ObservationOperator):
         self.obs_operator = obs_operator
         self.C, self.H, self.W = obs_operator.C, obs_operator.H, obs_operator.W
-        # Dense observation matrix in jax (num_obs, C*H*W), normalised-space H.
-        self._H = jnp.asarray(_torch_to_np(obs_operator.obs_matrix))
+        self._pre = None  # field -> field map applied BEFORE the sensor matrix
+        self._post = None  # elementwise map applied AFTER the sensor matrix
+        if getattr(obs_operator, "is_linear", True):
+            # Dense observation matrix in jax (num_obs, C*H*W), normalised-space H.
+            self._H = jnp.asarray(_torch_to_np(obs_operator.obs_matrix))
+        elif isinstance(obs_operator, PointwiseObservationOperator):
+            self._H = jnp.asarray(_torch_to_np(obs_operator.inner.obs_matrix))
+            name, c, eps = (
+                obs_operator.nonlinearity, obs_operator.strength, obs_operator.eps
+            )
+            self._post = lambda z: jax_pointwise_g(name, z, c, eps)
+        elif isinstance(obs_operator, VelocityMagnitudeOperator):
+            self._H = jnp.asarray(_torch_to_np(obs_operator.inner.obs_matrix))
+            op = obs_operator
+            self._pre = lambda f: jax_velocity_magnitude(
+                f, op.norm_std, op.norm_mean, op.velocity_scale, op.eps,
+                op.domain_length,
+            )
+        else:
+            raise NotImplementedError(
+                f"No jax port of observation operator {type(obs_operator).__name__}"
+            )
         # Observation coordinates in the 256^2 SOLVER frame, for the localized
         # EnKF's Gaspari-Cohn distance matrix. The 128^2 obs point (h, w) is the
         # co-located 256^2 point (2h, 2w). For the block-average super-res
@@ -189,12 +279,32 @@ class TorchHObservationOperator:
             chw = _torch_to_np(obs_operator.obs_indices_c_h_w)  # (num_obs, 3)
             self.obs_coords = jnp.asarray(chw[:, 1:3] * 2)  # (num_obs, 2) in 256 frame
         except Exception:  # pragma: no cover - defensive
-            self.obs_coords = None
+            # Operators without explicit point indices (the block-average
+            # super-resolution H): place each observation at the |H|-weighted
+            # centroid of the 128^2 cells it averages (the block centre), lifted
+            # to the 256^2 frame. Blocks do not wrap, so a plain mean is exact.
+            # (Added 2026-11-12 for the r=20 super-resolution EnKF cells.)
+            # A nonlinear wrapper has no obs_matrix: use its linear sensor map
+            # (the same matrix as self._H; identical for a linear operator).
+            sensor = getattr(obs_operator, "inner", obs_operator)
+            Hm = np.abs(_torch_to_np(sensor.obs_matrix)).reshape(
+                -1, self.C, self.H, self.W
+            ).sum(axis=1)  # (num_obs, H, W)
+            wsum = Hm.sum(axis=(1, 2))
+            hh, ww = np.meshgrid(np.arange(self.H), np.arange(self.W), indexing="ij")
+            ch = (Hm * hh).sum(axis=(1, 2)) / wsum
+            cw = (Hm * ww).sum(axis=(1, 2)) / wsum
+            self.obs_coords = jnp.asarray(np.stack([ch, cw], axis=1) * 2)
 
     def _apply_H_on_norm128(self, field_norm_128: jnp.ndarray) -> jnp.ndarray:
         """Apply the torch H (as a dense matrix) to a normalised 128^2 field."""
+        if self._pre is not None:
+            field_norm_128 = self._pre(field_norm_128)
         flat = field_norm_128.reshape(-1)
-        return self._H @ flat
+        out = self._H @ flat
+        if self._post is not None:
+            out = self._post(out)
+        return out
 
     def physical_observation_operator(
         self, u_physical_256: jnp.ndarray
@@ -285,7 +395,7 @@ def _spectral_ensemble_to_norm128_torch(
 
 def run_enkf_baseline(
     truth_obs: TruthAndObs,
-    obs_operator: LinearObservationOperator,
+    obs_operator: ObservationOperator,
     ensemble_size: int,
     variance: float,
     num_physical_steps: int,
@@ -412,7 +522,7 @@ DEFAULT_LETKF_LOCALIZATION_RADIUS = 20.0
 
 def run_letkf_baseline(
     truth_obs: TruthAndObs,
-    obs_operator: LinearObservationOperator,
+    obs_operator: ObservationOperator,
     ensemble_size: int,
     variance: float,
     num_physical_steps: int,
@@ -439,6 +549,10 @@ def run_letkf_baseline(
     config passes ``None`` it is defaulted to
     :data:`DEFAULT_LETKF_LOCALIZATION_RADIUS` (in 128-grid points) rather than
     building a non-localized variant.
+
+    For the non-local speed operator the localisation treats each speed sensor
+    as a point observation at its grid location -- an approximation (see
+    :class:`TorchHObservationOperator`).
     """
     obs_noise_std = float(variance) ** 0.5
     key = jax.random.PRNGKey(int(seed))
@@ -514,7 +628,7 @@ def run_letkf_baseline(
 
 def run_ensf_baseline(
     truth_obs: TruthAndObs,
-    obs_operator: LinearObservationOperator,
+    obs_operator: ObservationOperator,
     ensemble_size: int,
     variance: float,
     num_physical_steps: int,
@@ -555,7 +669,6 @@ def run_ensf_baseline(
     gen = torch.Generator(device="cpu").manual_seed(int(seed) + 7919)
 
     pde = _build_dynamics()
-    jax_H = TorchHObservationOperator(obs_operator)
     score_filter = EnsembleScoreFilter(analysis_steps=int(analysis_steps))
 
     ensemble_spectral = _init_ensemble_spectral(
@@ -635,7 +748,7 @@ def _systematic_resample(
 
 def run_particle_filter_baseline(
     truth_obs: TruthAndObs,
-    obs_operator: LinearObservationOperator,
+    obs_operator: ObservationOperator,
     ensemble_size: int,
     variance: float,
     num_physical_steps: int,
@@ -722,11 +835,293 @@ def run_particle_filter_baseline(
     )
 
 
+# --------------------------------------------------------------------------- #
+# Generative prior + EnKF (unguided learned-prior forecast, EnKF analysis).
+# --------------------------------------------------------------------------- #
+#
+# The question this baseline answers: does the true-solver EnKF do well on NS
+# because it forecasts with the TRUE PDE solver, or because of the Kalman update?
+# ``run_prior_enkf_baseline`` is :func:`run_enkf_baseline` with the forecast made
+# pluggable and NOTHING else changed:
+#
+# * same initial ensemble (``_init_ensemble_spectral``, same key, same 0.05 raw
+#   perturbation of the IC), same 256^2 spectral state, same observation operator
+#   (``TorchHObservationOperator``), same filter class + arguments
+#   (:func:`build_enkf_filter`, i.e. same R, Gaspari-Cohn radius / no localisation,
+#   inflation), same perturbed-observation draw, same per-step key schedule
+#   (``SpectralEnKF.assimilate`` splits ``subkey`` into forecast / analysis keys;
+#   this loop does the same split and calls ``analysis_step`` with the analysis key),
+#   same recorded posterior (``_spectral_ensemble_to_norm128_torch``).
+# * ``forecast="true_solver"`` forecasts with ``enkf.forecast_step(.., pde, key1)``
+#   -- exactly what ``assimilate`` does -- and reproduces ``run_enkf_baseline``
+#   bit for bit (tested).
+# * ``forecast=<sample_fn>`` forecasts with an UNGUIDED learned prior instead
+#   (:class:`PriorForecast`): each member carries its own L-frame normalised 128^2
+#   history; the analysed state of the previous step is the history's last frame
+#   (the same 256^2 -> 128^2 map that records the posterior), the forecast is lifted
+#   back to the 256^2 spectral state with the EnSF re-seed lift (bilinear fill,
+#   even points exact), and the analysis runs on it unchanged. Because H reads only
+#   the even (= 128^2) points and the localisation taper depends only on the
+#   state/obs coordinates, the analysis of the recorded 128^2 points does not
+#   depend on the odd-point fill.
+
+
+def build_enkf_filter(
+    obs_operator: ObservationOperator,
+    ensemble_size: int,
+    variance: float,
+    localization_radius: Optional[float] = None,
+    model_noise_std: float = 0.0,
+    localization_type: str = "distance",
+    corr_threshold: Optional[float] = None,
+    corr_inflation_max: float = 4.0,
+    corr_inflation_beta: float = 0.5,
+):  # type: ignore[no-untyped-def]
+    """The analysis object of :func:`run_enkf_baseline`: same class, same arguments.
+
+    A verbatim copy of that function's filter construction (kept separate so the
+    baseline itself is untouched); ``tests/test_ns_prior_enkf.py`` checks that the
+    two give identical analyses.
+    """
+    obs_noise_std = float(variance) ** 0.5
+    jax_H = TorchHObservationOperator(obs_operator)
+    use_localized = localization_radius is not None or localization_type == "correlation"
+    if use_localized:
+        return LocalizedSpectralEnKF(
+            grid_shape=(HIGH_RES, HIGH_RES),
+            ensemble_size=ensemble_size,
+            model_noise_std=model_noise_std,
+            obs_noise_std=obs_noise_std,
+            localization_radius=float(localization_radius)
+            if localization_radius is not None
+            else 0.0,
+            observation_operator=jax_H,
+            real_space=True,
+            adaptive_localization=False,
+            localization_type=localization_type,
+            corr_threshold=corr_threshold,
+            corr_inflation_max=corr_inflation_max,
+            corr_inflation_beta=corr_inflation_beta,
+        )
+    return SpectralEnKF(
+        grid_shape=(HIGH_RES, HIGH_RES),
+        ensemble_size=ensemble_size,
+        model_noise_std=model_noise_std,
+        obs_noise_std=obs_noise_std,
+        observation_operator=jax_H,
+        real_space=True,
+    )
+
+
+def norm128_to_spectral256(field_norm_128: torch.Tensor) -> jnp.ndarray:
+    """torch ``(E, 1, 128, 128)`` NORMALISED -> ``(E, 256, 129)`` raw spectrum.
+
+    The EnSF re-seed lift (denormalise, :func:`upsample_physical_128_to_256`,
+    ``rfft2``). Left inverse: ``_spectral_ensemble_to_norm128_torch`` returns the
+    input up to float32 FFT round-off.
+    """
+    raw_128 = np.asarray(field_norm_128[:, 0].detach().cpu().float().numpy()) * NORM_STD
+    raw_256 = jax.vmap(upsample_physical_128_to_256)(jnp.asarray(raw_128))
+    return jax.vmap(jnp.fft.rfft2)(raw_256)
+
+
+class PriorForecast:
+    """Unguided learned-prior forecast of a 256^2 spectral ensemble.
+
+    ``sample_fn(history) -> forecast`` maps per-member histories
+    ``[E, C, 128, 128, L]`` (normalised) to one forecast per member
+    ``[E, C, 128, 128]`` (in the driver: ``draw_unguided_forecast`` of the Ours
+    posterior). ``past`` holds the first ``L-1`` history frames ``[E, C, 128, 128,
+    L-1]``; at every call the incoming (analysed) ensemble, mapped to normalised
+    128^2 exactly as the recorded posterior is, becomes the last frame, and after
+    the forecast the window slides by one (``model.sample``'s
+    ``cat([fh[..., 1:], new])``). The jax key is not used: the prior draws from the
+    torch RNG.
+    """
+
+    def __init__(self, sample_fn, past: torch.Tensor):  # type: ignore[no-untyped-def]
+        self.sample_fn = sample_fn
+        self.past = past.detach().cpu().float()
+        self.last_history: Optional[torch.Tensor] = None
+        self.last_forecast: Optional[torch.Tensor] = None
+
+    def __call__(self, ensemble_spectral: jnp.ndarray, key) -> jnp.ndarray:  # type: ignore[no-untyped-def]
+        del key
+        current = _spectral_ensemble_to_norm128_torch(ensemble_spectral)  # (E,1,128,128)
+        history = torch.cat([self.past, current.unsqueeze(-1)], dim=-1)
+        forecast = self.sample_fn(history).detach().cpu().float()
+        if forecast.shape != current.shape:
+            raise ValueError(
+                f"prior forecast has shape {tuple(forecast.shape)}, "
+                f"expected {tuple(current.shape)}"
+            )
+        self.past = history[..., 1:]
+        self.last_history, self.last_forecast = history, forecast
+        return norm128_to_spectral256(forecast)
+
+
+class TrueSolverForecast:
+    """The baseline forecast: ``enkf.forecast_step(ensemble, pde, key)``."""
+
+    def __init__(self, enkf, pde):  # type: ignore[no-untyped-def]
+        self.enkf, self.pde = enkf, pde
+
+    def __call__(self, ensemble_spectral: jnp.ndarray, key) -> jnp.ndarray:  # type: ignore[no-untyped-def]
+        return self.enkf.forecast_step(ensemble_spectral, self.pde, key)
+
+
+def _spread(ens_norm_128: torch.Tensor) -> float:
+    """RMS over the grid of the per-point ensemble std (normalised units)."""
+    return float(ens_norm_128.double().var(dim=0, unbiased=True).mean().sqrt())
+
+
+def run_prior_enkf_baseline(
+    truth_obs: TruthAndObs,
+    obs_operator: ObservationOperator,
+    ensemble_size: int,
+    variance: float,
+    num_physical_steps: int,
+    len_field_history: int,
+    seed: int,
+    forecast="true_solver",  # type: ignore[no-untyped-def]
+    localization_radius: Optional[float] = None,
+    inflation: float = 1.0,
+    model_noise_std: float = 0.0,
+    init_perturb_std: float = 0.05,
+    localization_type: str = "distance",
+    corr_threshold: Optional[float] = None,
+    corr_inflation_max: float = 4.0,
+    corr_inflation_beta: float = 0.5,
+    divergence_rmse_threshold: Optional[float] = None,
+    nfe_counter=None,  # type: ignore[no-untyped-def]
+    label: str = "PriorEnKF",
+) -> AssimResult:
+    """:func:`run_enkf_baseline` with a pluggable forecast (see the section notes).
+
+    ``forecast``: ``"true_solver"`` (the jax-cfd stochastic solver; identical to
+    :func:`run_enkf_baseline`) or a ``sample_fn`` for :class:`PriorForecast`, with
+    the initial history frames ``0..L-2`` taken from ``truth_obs.field_history``
+    (the IC trajectory) and frame ``L-1`` the EnKF's perturbed initial ensemble.
+
+    ``divergence_rmse_threshold`` (default off): as in ``run_assimilation``, a step
+    whose analysis-mean RMSE is non-finite or above it stops the run and NaN-pads
+    the rest (``AssimResult.diverged``). ``nfe_counter`` (optional, an
+    ``NFECounter`` on the prior network) gives ``nfe_per_step``.
+
+    The returned result carries ``diagnostics`` (per-step forecast / analysis
+    spread and ensemble-mean RMSE, normalised 128^2 units) as an extra attribute.
+    """
+    key = jax.random.PRNGKey(int(seed))
+    key, init_key = jax.random.split(key)
+
+    enkf = build_enkf_filter(
+        obs_operator, ensemble_size, variance,
+        localization_radius=localization_radius,
+        model_noise_std=model_noise_std,
+        localization_type=localization_type,
+        corr_threshold=corr_threshold,
+        corr_inflation_max=corr_inflation_max,
+        corr_inflation_beta=corr_inflation_beta,
+    )
+    if isinstance(forecast, str):
+        if forecast != "true_solver":
+            raise ValueError(f"forecast must be 'true_solver' or a callable, got {forecast!r}")
+        forecaster = TrueSolverForecast(enkf, _build_dynamics())
+    else:
+        fh = truth_obs.field_history  # [1, C, H, W, L]
+        if fh.shape[-1] != len_field_history:
+            raise ValueError(
+                f"field_history has {fh.shape[-1]} frames, expected {len_field_history}"
+            )
+        past = fh[..., : len_field_history - 1].detach().cpu().float()
+        past = past.expand(ensemble_size, *past.shape[1:]).clone()
+        forecaster = PriorForecast(forecast, past)
+
+    ensemble_spectral = _init_ensemble_spectral(
+        truth_obs.init_base, ensemble_size, init_key, init_perturb_std
+    )
+
+    obs_np = _torch_to_np(truth_obs.observations)[0]  # (num_obs, T)
+    T = num_physical_steps
+    C, H, W = obs_operator.C, obs_operator.H, obs_operator.W
+
+    posterior = torch.zeros(ensemble_size, C, H, W, T)
+    init_norm = _spectral_ensemble_to_norm128_torch(ensemble_spectral)  # (E,1,128,128)
+    for t in range(len_field_history):
+        posterior[..., t] = init_norm
+
+    diagnostics: dict = {
+        "phys_idx": [], "forecast_spread": [], "analysis_spread": [],
+        "forecast_rmse": [], "analysis_rmse": [], "seconds": [],
+    }
+    diverged = False
+    if nfe_counter is not None:
+        nfe_counter.reset()
+    n_assim = T - len_field_history
+    start = time.time()
+    for t in range(len_field_history, T):
+        t0 = time.time()
+        key, subkey = jax.random.split(key)
+        # == SpectralEnKF.assimilate: key1 -> forecast, key2 -> perturbed obs.
+        key1, key2 = jax.random.split(subkey)
+        obs_t = jnp.asarray(obs_np[:, t])
+        forecast_spectral = forecaster(ensemble_spectral, key1)
+        ensemble_spectral = enkf.analysis_step(
+            forecast_spectral, obs_t, key2, inflation, None
+        )
+        analysis_norm = _spectral_ensemble_to_norm128_torch(ensemble_spectral)
+        posterior[..., t] = analysis_norm
+
+        forecast_norm = _spectral_ensemble_to_norm128_torch(forecast_spectral)
+        true_t = truth_obs.true_trajectory[0, ..., t].cpu()  # (1, 128, 128)
+        rmse = float(torch.sqrt(torch.mean((analysis_norm.mean(dim=0) - true_t) ** 2)))
+        f_rmse = float(torch.sqrt(torch.mean((forecast_norm.mean(dim=0) - true_t) ** 2)))
+        diagnostics["phys_idx"].append(t)
+        diagnostics["forecast_spread"].append(_spread(forecast_norm))
+        diagnostics["analysis_spread"].append(_spread(analysis_norm))
+        diagnostics["forecast_rmse"].append(f_rmse)
+        diagnostics["analysis_rmse"].append(rmse)
+        diagnostics["seconds"].append(time.time() - t0)
+        logger.info(
+            "[%s] step %d/%d  RMSE(norm)=%.4f  forecast RMSE=%.4f  spread f/a=%.4f/%.4f  %.1fs",
+            label, t, T - 1, rmse, f_rmse, diagnostics["forecast_spread"][-1],
+            diagnostics["analysis_spread"][-1], diagnostics["seconds"][-1],
+        )
+        if divergence_rmse_threshold is not None and (
+            not np.isfinite(rmse) or rmse > float(divergence_rmse_threshold)
+        ):
+            logger.warning(
+                "Divergence guard: ensemble RMSE %.3g exceeds %.3g at physical step "
+                "%d -- aborting cell.", rmse, float(divergence_rmse_threshold), t,
+            )
+            posterior[..., t + 1:] = float("nan")
+            diverged = True
+            break
+    elapsed = time.time() - start
+
+    nfe = (
+        nfe_counter.count / max(n_assim, 1) if nfe_counter is not None else float("nan")
+    )
+    result = AssimResult(
+        posterior_trajectory=posterior,
+        true_trajectory=truth_obs.true_trajectory,
+        nfe_per_step=float(nfe),
+        seconds_per_step=elapsed / max(n_assim, 1),
+        diverged=diverged,
+    )
+    result.diagnostics = diagnostics  # type: ignore[attr-defined]
+    return result
+
+
 __all__ = [
     "run_enkf_baseline",
     "run_letkf_baseline",
     "run_ensf_baseline",
     "run_particle_filter_baseline",
+    "run_prior_enkf_baseline",
+    "build_enkf_filter",
+    "PriorForecast",
+    "norm128_to_spectral256",
     "TorchHObservationOperator",
     "subsample2",
     "upsample_physical_128_to_256",

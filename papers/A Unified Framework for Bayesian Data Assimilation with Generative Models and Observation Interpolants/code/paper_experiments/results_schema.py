@@ -38,11 +38,12 @@ from typing import ClassVar
 
 
 class Case(str, Enum):
-    """The three test cases. Value is the tidy-file ``case`` string."""
+    """The test cases. Value is the tidy-file ``case`` string."""
 
     ANALYTICAL = "analytical"
     NAVIER_STOKES = "navier_stokes"
     URBAN = "urban"
+    LORENZ96 = "lorenz96"
 
 
 # --------------------------------------------------------------------------- #
@@ -54,7 +55,9 @@ class Method(str, Enum):
     """Canonical method labels. Value is the tidy-file ``method`` string.
 
     These map 1:1 to the row labels in ``sections/results.tex`` (see
-    ``make_tables.METHOD_ROW_ORDER`` and ``METHOD_LATEX_LABEL``).
+    ``make_tables.METHOD_ROW_ORDER`` and ``METHOD_LATEX_LABEL``), except
+    ``ONE_STEP_ORACLE`` and the ``PRIOR_ENKF_*`` rows, which appear in no table of
+    the paper yet.
     """
 
     # ---- FINAL PAPER METHOD LINEUP -------------------------------------- #
@@ -73,16 +76,30 @@ class Method(str, Enum):
 
     # Diffusion-model prior + SDE.
     SDA = "SDA"  # score-based DA (rozet_score-based_2023), single-window, on the DM prior
+    TMPD = "TMPD"  # Tweedie moment projection (boys_tweedie_2024), on the DM prior; non-paper baseline
     SURGE = "SURGE"  # SURGE particle filter (wei_surge_2026), standalone DPS guidance
     # SURGE combined with another method's guidance (paper: SURGE + SDA / FlowDAS).
     SURGE_SDA = "SURGE (SDA)"  # SURGE SMC on the FM/DM prior, SDA likelihood as guidance
     SURGE_FLOWDAS = "SURGE (FlowDAS)"  # SURGE SMC on the SI prior, FlowDAS likelihood as guidance
+    # SURGE SMC layer on OUR samplers (our interpolant likelihood as the guidance;
+    # variant-tagged jacfree / shared like the Ours rows). No FM-ODE: g = 0.
+    SURGE_SI_SDE = "SURGE (SI-SDE)"
+    SURGE_DM_SDE = "SURGE (DM-SDE)"
 
     # Classical data assimilation (ground-truth EnKF + conventional baselines).
     ENKF = "EnKF"
     LETKF = "LETKF"
     PARTICLE_FILTER = "Particle filter"
     ENSEMBLE_SCORE_FILTER = "Ensemble score filter"
+    # The exact one-step posterior drawn per member without reweighting, on the true
+    # model: what the samplers would produce with perfect networks (Lorenz 96 only).
+    ONE_STEP_ORACLE = "One-step oracle"
+    # Unguided trained-prior forecast + the EnKF baseline's stochastic, localised
+    # update (NS; FORECAST_CORRECTION.md section 2): the EnKF row with only the
+    # forecast model swapped. In no table of the paper yet.
+    PRIOR_ENKF_SI_SDE = "SI-SDE prior + EnKF"
+    PRIOR_ENKF_DM_SDE = "DM-SDE prior + EnKF"
+    PRIOR_ENKF_FM_ODE = "FM-ODE prior + EnKF"
 
     # ---- DEPRECATED (kept for back-compat with old result files; NOT in the
     # final paper lineup, removed from the run registry in driver.NS_METHODS). #
@@ -112,11 +129,40 @@ class Scenario(str, Enum):
     # back to each knob's `default`. Declared AFTER sparse_1p5 so `SCENARIOS` keeps
     # its density ordering (5% -> 1/64 -> 1/128).
     SPARSE_0p78 = "sparse 0.78125%"
+    # NONLINEAR observation operators (opt-in; not in any default lineup). Same
+    # sensor mask + noise draws as the linear parent (``seed_scenario`` in the
+    # scenario YAML); only h differs. NS: arctan / speed on the 5% mask. Urban:
+    # arctan on the velocity channels (u, v, w) at 1/64.
+    SPARSE_5_ARCTAN = "sparse 5% arctan"
+    SPARSE_5_SPEED = "sparse 5% speed"
+    SPARSE_1p5_ARCTAN_VEL = "sparse 1.5625% arctan (uvw)"
+    # Its LINEAR control: same uvw sensors + noise draws, h = L.
+    SPARSE_1p5_VEL = "sparse 1.5625% (uvw)"
     ANALYTICAL = "analytical"  # Case 1 has a single (joint) scenario.
+    LORENZ96 = "lorenz96"  # one observation network, fixed in configs/case/lorenz96.yaml
+    # Same sites, truths and noise draws, h = arctan(c L x) / c (`driver.py --obs arctan`).
+    LORENZ96_ARCTAN = "lorenz96_arctan"
+    # Same sites, truths and noise draws, h = (L x)^2 (`driver.py --obs square`).
+    LORENZ96_SQUARE = "lorenz96_square"
+    # Same sites, truths and noise draws, h = |L x| (`driver.py --obs abs`).
+    LORENZ96_ABS = "lorenz96_abs"
 
 
-SCENARIOS: tuple[Scenario, ...] = tuple(Scenario)
-"""All canonical scenarios, in declaration order."""
+NONLINEAR_STUDY_SCENARIOS: tuple[Scenario, ...] = (
+    Scenario.SPARSE_5_ARCTAN,
+    Scenario.SPARSE_5_SPEED,
+    Scenario.SPARSE_1p5_ARCTAN_VEL,
+    Scenario.SPARSE_1p5_VEL,
+    Scenario.LORENZ96_ARCTAN,
+    Scenario.LORENZ96_SQUARE,
+    Scenario.LORENZ96_ABS,
+)
+"""Opt-in nonlinear-observation study scenarios (and the urban linear control)."""
+
+SCENARIOS: tuple[Scenario, ...] = tuple(
+    s for s in Scenario if s not in NONLINEAR_STUDY_SCENARIOS
+)
+"""All canonical (linear-observation) scenarios, in declaration order."""
 
 
 # --------------------------------------------------------------------------- #
@@ -149,10 +195,19 @@ class Metric(str, Enum):
 
     # (c) Distributional fidelity.
     KL_POINTS = "kl_points"  # KL at points (fields + analytical)
-    SLICED_W2 = "sliced_w2"  # Case 1 full joint
+    SLICED_W2 = "sliced_w2"  # Case 1 full joint; Lorenz 96 per-step posterior vs PF
+    # Against the particle-filter posterior (Lorenz 96).
+    MEAN_ERROR_VS_PF = "mean_error_vs_pf"  # RMS over sites, in posterior std units
+    VAR_ERROR_VS_PF = "var_error_vs_pf"  # RMS over sites of log(var / var_pf)
+    SPREAD = "spread"  # mean ensemble std over sites
+    DIVERGED_FRACTION = "diverged_fraction"  # members lost per step, 0 = none
 
     # (d) Cost.
     NFE = "nfe"  # network evals per assimilation step
+    # Reverse-mode VJPs (backward passes) per assimilation step, NOT counted in
+    # ``nfe``. Emitted only by methods that take them on top of their forwards
+    # (TMPD: d_y per guided step for full/diagonal, 2 for row_sum).
+    VJP = "vjp"
     SECONDS = "seconds"  # wall-clock s/step at matched E
 
 
@@ -406,6 +461,7 @@ __all__ = [
     "METHODS",
     "Scenario",
     "SCENARIOS",
+    "NONLINEAR_STUDY_SCENARIOS",
     "Metric",
     "METRICS",
     "SEED_AGGREGATED",
