@@ -49,7 +49,7 @@ loss_fn:
   _target_: torch.nn.MSELoss
 
 trainer:
-  _target_: scisi.training.trainer.Trainer
+  _target_: scisi.training.flow_trainer.FlowTrainer
   num_epochs: 8
   device: auto # cuda, then mps, then cpu; resolved in cases/lorenz96/train.py
   early_stopping:
