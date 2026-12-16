@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import tqdm
 
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
 from scisi.sampling.sde_solvers import euler_maruyama_step, heun_step
 
@@ -44,6 +45,7 @@ class StochasticInterpolantPosterior(BasePosterior):
         likelihood_model: nn.Module,
         diffusion_term: Optional[Callable] = None,
         resample: bool = False,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """
         Initialize stochastic interpolant posterior.
@@ -56,15 +58,18 @@ class StochasticInterpolantPosterior(BasePosterior):
                 native ``gamma_tau``.
             resample: Optional SMC resampling, off by default (not part of the
                 paper method).
+            forecast_correction: Optional :class:`BaseCorrector` applied in
+                :meth:`_post_sample`. Defaults to ``None``.
         """
+        self.resample = resample
         super(StochasticInterpolantPosterior, self).__init__(
             model=model,
             likelihood_model=likelihood_model,
             diffusion_term=diffusion_term,
             gaussian_base=False,
+            forecast_correction=forecast_correction,
         )
 
-        self.resample = resample
         self.counter = 0
         self.weights = None
         self.log_likelihood = None
@@ -147,11 +152,17 @@ class StochasticInterpolantPosterior(BasePosterior):
         base: torch.Tensor,
         observations: torch.Tensor,
         field_history: torch.Tensor,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Optional SMC resampling (off by default)."""
+        """Optional SMC resampling (off by default), then any post-sample corrector."""
 
         if not self.resample:
-            return base, field_history
+            return super()._post_sample(
+                base=base,
+                observations=observations,
+                field_history=field_history,
+                **kwargs,
+            )
 
         diff = observations - self.likelihood_model.obs_operator(base.to(self.device))
 
@@ -181,6 +192,16 @@ class StochasticInterpolantPosterior(BasePosterior):
 
             print(f"Resampling {resample_indices.shape[0]} particles")
 
-            return base[resample_indices], field_history[resample_indices]
+            return super()._post_sample(
+                base=base[resample_indices],
+                observations=observations,
+                field_history=field_history[resample_indices],
+                **kwargs,
+            )
 
-        return base, field_history
+        return super()._post_sample(
+            base=base,
+            observations=observations,
+            field_history=field_history,
+            **kwargs,
+        )

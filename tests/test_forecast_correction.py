@@ -129,9 +129,12 @@ class ExactMemberPosterior(BasePosterior):
         y = observations.double().reshape(-1, self.H64.shape[0])
         x = mu + (y - mu @ self.H64.T) @ self.Kq.T + torch.randn_like(mu) @ self.Lpost.T
         x = x.float().reshape(field_history[..., -1].shape)
-        # A subclass that overrides ``sample`` calls the hook itself.
-        x = self._apply_forecast_correction(
-            x, field_history, observations, num_steps, stepper, field_cond, pars_cond, batch_size)
+        # A subclass that overrides ``sample`` calls ``_post_sample`` itself.
+        x, field_history = self._post_sample(
+            x, observations, field_history,
+            num_steps=num_steps, stepper=stepper, field_cond=field_cond,
+            pars_cond=pars_cond, batch_size=batch_size,
+        )
         if return_field_history:
             return x, torch.cat([field_history[..., 1:], x.unsqueeze(-1)], -1)
         return x
@@ -800,8 +803,13 @@ def test_sample_override_without_hook_raises(lg):
     A, Q, rows, r, op = lg
 
     class NoHook(ExactMemberPosterior):
-        def _apply_forecast_correction(self, base, *a, **k):
-            return base  # simulates an override of ``sample`` that skips the hook
+        def sample(self, base, batch_size, num_steps, field_history, observations,
+                   field_cond=None, pars_cond=None, stepper=None, return_field_history=False):
+            # Overrides ``sample`` and skips ``_post_sample``.
+            x = field_history[..., -1].clone()
+            if return_field_history:
+                return x, torch.cat([field_history[..., 1:], x.unsqueeze(-1)], -1)
+            return x
 
     with pytest.raises(NotImplementedError):
         _kalman_run(NoHook(A, Q, op, r), A, Q, rows, r, 10, 2, 0, ForecastCorrection(enabled=True))
@@ -979,3 +987,189 @@ def test_velocity_magnitude_operator_correction_matches_reference():
     out_b = ForecastCorrection(enabled=True, localisation=loc, q_source="bank", residual_bank=bank,
                                update_cap=0.5).correct(x, f, y, nl, 0.05, perturbations=e)
     assert torch.isfinite(out_b).all()
+
+
+# --------------------------------------------------------------------------- #
+# Constructor injection, Hydra instantiation, and custom BaseCorrector layout
+# --------------------------------------------------------------------------- #
+
+
+class _ShiftCorrector(fc.BaseCorrector):
+    """Minimal custom corrector implementing only ``apply``."""
+
+    def __init__(self, shift: float = 0.0, enabled: bool = True):
+        self.shift = float(shift)
+        self.enabled = bool(enabled)
+        self.seen_phys_idx: list[int | None] = []
+        self.seen_prev: list[torch.Tensor] = []
+
+    def reset(self) -> None:
+        super().reset()
+        self.seen_phys_idx.clear()
+        self.seen_prev.clear()
+
+    def apply(self, posterior, base, prev_history, observations, num_steps, stepper,
+              field_cond=None, pars_cond=None, batch_size=128):
+        self.seen_phys_idx.append(self.current_phys_idx)
+        self.seen_prev.append(prev_history[..., -1].clone())
+        return base + self.shift
+
+
+def test_constructor_argument_default_none_and_validation(lg):
+    from scisi.posterior_models.dflow_posterior import DFlowPosterior
+    from scisi.posterior_models.diffusion_posterior import DiffusionPosterior
+    from scisi.posterior_models.tmpd_posterior import TMPDPosterior
+
+    A, Q, rows, r, op = lg
+    d = A.shape[0]
+    si_post, si_stepper = _real_posterior("si", A, Q, op)
+    fm_post, fm_stepper = _real_posterior("fm_ode", A, Q, op)
+    assert si_post.forecast_correction is None and fm_post.forecast_correction is None
+
+    # Default ForecastCorrection() is enabled=True when explicitly constructed.
+    corr = ForecastCorrection(forecast_num_steps=2, forecast_seed=0)
+    assert corr.enabled
+
+    si_corr = StochasticInterpolantPosterior(
+        model=si_post.model, likelihood_model=si_post.likelihood_model, forecast_correction=corr)
+    fm_corr = FlowMatchingPosterior(
+        model=fm_post.model, likelihood_model=fm_post.likelihood_model, forecast_correction=corr)
+    diff_corr = DiffusionPosterior(
+        model=fm_post.model, likelihood_model=fm_post.likelihood_model,
+        diffusion_term=lambda t: torch.zeros_like(t), forecast_correction=corr)
+    dflow_corr = DFlowPosterior(
+        model=fm_post.model, likelihood_model=_Likelihood(op, r),
+        num_optim_steps=1, ode_steps=2, burn=0, forecast_correction=corr)
+    assert all(p.forecast_correction is corr for p in (si_corr, fm_corr, diff_corr, dflow_corr))
+
+    # Passing forecast_correction to __init__ corrects sample_trajectory without a per-call kwarg.
+    traj = _trajectory(si_corr, si_stepper, d, steps=3)
+    assert torch.isfinite(traj).all() and len(corr.diagnostics.records) == 2
+
+    traj_fm = _trajectory(fm_corr, fm_stepper, d, steps=3)
+    assert torch.isfinite(traj_fm).all() and len(corr.diagnostics.records) == 2
+
+    # Fail-fast validation in __init__ for unsupported posteriors or invalid corrector types.
+    with pytest.raises(NotImplementedError):
+        StochasticInterpolantPosterior(
+            model=si_post.model, likelihood_model=si_post.likelihood_model,
+            resample=True, forecast_correction=corr)
+    with pytest.raises(NotImplementedError):
+        SurgeStochasticInterpolantPosterior(
+            model=si_post.model, obs_operator=op, variance=r,
+            likelihood_model=si_post.likelihood_model, forecast_correction=corr)
+    with pytest.raises(NotImplementedError):
+        SurgeFlowMatchingPosterior(
+            model=fm_post.model, obs_operator=op, variance=r,
+            likelihood_model=fm_post.likelihood_model,
+            diffusion_term=lambda t: torch.ones_like(t), forecast_correction=corr)
+    with pytest.raises(TypeError):
+        FlowMatchingPosterior(
+            model=fm_post.model, likelihood_model=fm_post.likelihood_model,
+            forecast_correction=ForecastCorrectionConfig())
+
+    # TMPDPosterior also accepts forecast_correction in __init__.
+    class _StubTMPDLik(nn.Module):
+        def guided_terms(self, **kw):  # pragma: no cover - signature check only
+            return {}
+
+    tmpd_post = TMPDPosterior(
+        model=fm_post.model, likelihood_model=_StubTMPDLik(),
+        diffusion_term=lambda t: torch.ones_like(t), forecast_correction=corr)
+    assert tmpd_post.forecast_correction is corr
+
+
+def test_hydra_instantiate_posterior_with_forecast_correction(lg):
+    import hydra
+    from omegaconf import OmegaConf
+
+    A, Q, rows, r, op = lg
+    d = A.shape[0]
+    fm_post, stepper = _real_posterior("fm_ode", A, Q, op)
+
+    cfg_none = OmegaConf.create({
+        "_target_": "scisi.posterior_models.flow_matching_posterior.FlowMatchingPosterior",
+        "forecast_correction": None,
+    })
+    post_none = hydra.utils.instantiate(
+        cfg_none, model=fm_post.model, likelihood_model=fm_post.likelihood_model)
+    assert post_none.forecast_correction is None
+
+    cfg_fc = OmegaConf.create({
+        "_target_": "scisi.posterior_models.flow_matching_posterior.FlowMatchingPosterior",
+        "forecast_correction": {
+            "_target_": "scisi.posterior_models.forecast_correction.ForecastCorrection",
+            "gain_scale": 0.5,
+            "q_source": "online",
+            "forecast_num_steps": 2,
+            "forecast_seed": 7,
+            "localisation": {
+                "_target_": "scisi.posterior_models.forecast_correction.grid_localisation",
+                "shape": [1, 1, d],
+                "radius": 2.0,
+                "periodic": True,
+            },
+        },
+    })
+    post_fc = hydra.utils.instantiate(
+        cfg_fc, model=fm_post.model, likelihood_model=fm_post.likelihood_model)
+    assert isinstance(post_fc.forecast_correction, ForecastCorrection)
+    assert post_fc.forecast_correction.enabled
+    assert post_fc.forecast_correction.config.gain_scale == 0.5
+    assert post_fc.forecast_correction.config.localisation is not None
+
+    ref = _trajectory(post_none, stepper, d, steps=3)
+    out = _trajectory(post_fc, stepper, d, steps=3)
+    assert torch.isfinite(out).all() and not torch.equal(out, ref)
+    assert len(post_fc.forecast_correction.diagnostics.records) == 2
+
+
+def test_custom_base_corrector_in_post_sample_and_hydra(lg):
+    import hydra
+    from omegaconf import OmegaConf
+
+    A, Q, rows, r, op = lg
+    d = A.shape[0]
+    si_post, stepper = _real_posterior("si", A, Q, op)
+    fh = torch.randn(4, 1, 1, d, 1)
+    y = torch.randn(1, rows.numel())
+    def sample_kw():
+        return dict(base=fh[..., -1].clone(), batch_size=4, num_steps=4,
+                    field_history=fh.clone(), observations=y, stepper=stepper)
+
+    torch.manual_seed(0)
+    plain = si_post.sample(**sample_kw())
+
+    # Custom BaseCorrector passed via __init__ runs inside _post_sample before field_history update.
+    custom = _ShiftCorrector(shift=1.25)
+    si_custom = StochasticInterpolantPosterior(
+        model=si_post.model, likelihood_model=si_post.likelihood_model, forecast_correction=custom)
+    torch.manual_seed(0)
+    shifted, new_fh = si_custom.sample(**sample_kw(), return_field_history=True)
+    torch.testing.assert_close(shifted, plain + 1.25)
+    assert torch.equal(new_fh[..., -1], shifted)
+    assert torch.equal(custom.seen_prev[0], fh[..., -1])  # prev_history is pre-update x^k_i
+
+    # Trajectory resets the corrector and populates current_phys_idx per assimilated step.
+    _trajectory(si_custom, stepper, d, steps=5, every=2)
+    assert custom.seen_phys_idx == [1, 3]
+
+    # Disabled custom corrector is a bit-for-bit no-op.
+    disabled = _ShiftCorrector(shift=1.25, enabled=False)
+    si_off = StochasticInterpolantPosterior(
+        model=si_post.model, likelihood_model=si_post.likelihood_model, forecast_correction=disabled)
+    torch.manual_seed(0)
+    assert torch.equal(si_off.sample(**sample_kw()), plain) and not disabled.seen_prev
+
+    # Custom corrector instantiated through Hydra.
+    cfg = OmegaConf.create({
+        "_target_": "scisi.posterior_models.stochastic_interpolant_posterior.StochasticInterpolantPosterior",
+        "forecast_correction": {
+            "_target_": f"{_ShiftCorrector.__module__}.{_ShiftCorrector.__qualname__}",
+            "shift": 0.5,
+        },
+    })
+    post_hydra = hydra.utils.instantiate(
+        cfg, model=si_post.model, likelihood_model=si_post.likelihood_model)
+    torch.manual_seed(0)
+    torch.testing.assert_close(post_hydra.sample(**sample_kw()), plain + 0.5)

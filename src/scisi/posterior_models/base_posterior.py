@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import tqdm
 
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.sampling.sde_solvers import euler_maruyama_step, heun_step
 
 logger = logging.getLogger(__name__)
@@ -23,11 +24,10 @@ class BasePosterior(nn.Module):
     #: Whether an enabled ``forecast_correction`` is accepted. Subclasses whose
     #: ``sample`` permutes members (SMC resampling) set False.
     supports_forecast_correction: bool = True
-    #: Optional forecast-residual correction applied at the end of every
-    #: ``sample`` call (a ``ForecastCorrection`` or ``None``). ``None`` (default)
-    #: or a disabled correction: no effect, bit-for-bit. See
-    #: ``scisi.posterior_models.forecast_correction``.
-    forecast_correction = None
+    #: Optional post-sampling corrector applied inside :meth:`_post_sample`
+    #: (a :class:`BaseCorrector` or ``None``). ``None`` (default) or a disabled
+    #: corrector is a bit-for-bit no-op.
+    forecast_correction: Optional[BaseCorrector] = None
 
     def __init__(
         self,
@@ -36,6 +36,7 @@ class BasePosterior(nn.Module):
         diffusion_term: Optional[Callable] = None,
         gaussian_base: bool = False,
         drift_time_shift: float = 0.0,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """
         Initialize base posterior.
@@ -44,7 +45,6 @@ class BasePosterior(nn.Module):
             model: Model.
             likelihood_model: Likelihood model.
             diffusion_term: Diffusion term.
-            resample: Whether to resample the base.
             gaussian_base: Whether to sample the base from a Gaussian distribution.
             drift_time_shift: Fraction of ``dt`` by which the per-step drift/guidance
                 is evaluated ahead of the left node. ``0.0`` (default) is the
@@ -54,6 +54,9 @@ class BasePosterior(nn.Module):
                 and the node grid are unchanged -- only the drift-evaluation
                 pseudo-time is offset (the likelihood clamps ``tau`` away from the
                 endpoints, so the terminal ``tau=1`` evaluation is guarded).
+            forecast_correction: Optional :class:`BaseCorrector` (e.g.
+                :class:`ForecastCorrection`) applied in :meth:`_post_sample` after
+                each assimilated step. Defaults to ``None`` (no correction).
         """
         super(BasePosterior, self).__init__()
 
@@ -72,6 +75,10 @@ class BasePosterior(nn.Module):
             self.default_diffusion_term = False
 
         self.gaussian_base = gaussian_base
+        self.forecast_correction = forecast_correction
+        self._correction_calls = 0
+        if self.forecast_correction is not None:
+            self._active_forecast_correction()
 
     @property
     def device(self) -> str:
@@ -103,8 +110,34 @@ class BasePosterior(nn.Module):
         base: torch.Tensor,
         observations: torch.Tensor,
         field_history: torch.Tensor,
+        num_steps: int = 1,
+        stepper: Callable = euler_maruyama_step,
+        field_cond: torch.Tensor | None = None,
+        pars_cond: torch.Tensor | None = None,
+        batch_size: int = MAX_BATCH_SIZE,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Actions to be taken after the sampling."""
+        """Actions to be taken after sampling, before updating ``field_history``.
+
+        Applies ``self.forecast_correction`` when set and enabled (identity when
+        ``None`` or disabled). Subclasses overriding ``_post_sample`` should
+        call ``super()._post_sample(...)`` if they support correctors, and
+        subclasses overriding ``sample`` must call ``self._post_sample(...)``
+        before appending the new state to ``field_history``.
+        """
+        correction = self._active_forecast_correction()
+        if correction is not None:
+            base = correction.apply(
+                self,
+                base=base,
+                prev_history=field_history,
+                observations=observations,
+                num_steps=num_steps,
+                stepper=stepper,
+                field_cond=field_cond,
+                pars_cond=pars_cond,
+                batch_size=batch_size,
+            )
+            self._correction_calls += 1
         return base, field_history
 
     @abstractmethod
@@ -125,54 +158,20 @@ class BasePosterior(nn.Module):
         """Forward pass."""
         pass
 
-    def _active_forecast_correction(self):
-        """The enabled ``ForecastCorrection`` on ``self`` (support checked), or ``None``."""
+    def _active_forecast_correction(self) -> Optional[BaseCorrector]:
+        """The enabled ``BaseCorrector`` on ``self`` (support checked), or ``None``."""
         value = self.forecast_correction
         if value is None:
             return None
-        from scisi.posterior_models.forecast_correction import ForecastCorrection
-
-        if not isinstance(value, ForecastCorrection):
+        if not isinstance(value, BaseCorrector):
             raise TypeError(
-                "forecast_correction must be a ForecastCorrection or None, got "
+                "forecast_correction must be a BaseCorrector or None, got "
                 f"{type(value).__name__}"
             )
         if not value.enabled:
             return None
         value.check_supported(self)
         return value
-
-    def _apply_forecast_correction(
-        self,
-        base: torch.Tensor,
-        field_history: torch.Tensor,
-        observations: torch.Tensor,
-        num_steps: int,
-        stepper: Callable,
-        field_cond: torch.Tensor | None,
-        pars_cond: torch.Tensor | None,
-        batch_size: int,
-    ) -> torch.Tensor:
-        """Forecast-residual correction of a guided sample; identity when off.
-
-        Call at the end of ``sample``, BEFORE the new state is appended, so that
-        ``field_history[..., -1]`` is each member's previous state. Subclasses
-        that override ``sample`` must call it there too (``DFlowPosterior`` does).
-        """
-        correction = self._active_forecast_correction()
-        if correction is None:
-            return base
-        return correction.apply(
-            self,
-            base=base,
-            prev_history=field_history,
-            observations=observations,
-            num_steps=num_steps,
-            stepper=stepper,
-            field_cond=field_cond,
-            pars_cond=pars_cond,
-            batch_size=batch_size,
-        )
 
     def sample(
         self,
@@ -313,19 +312,18 @@ class BasePosterior(nn.Module):
                     dt=dt
                 )
 
+            # Post-sampling hook (runs ``self.forecast_correction`` if enabled),
+            # before the new state is appended so ``field_history[..., -1]`` is
+            # still each member's previous state x^k_i.
             base, field_history = self._post_sample(
                 base=base,
                 observations=observations,
-                field_history=field_history
-            )
-
-            # Optional forecast-residual correction (default off: no-op). Runs
-            # after any subclass ``_post_sample`` and before the new state is
-            # appended, so ``field_history[..., -1]`` is still each member's
-            # previous state x^k_i. Draws its forecasts after the guided sample.
-            base = self._apply_forecast_correction(
-                base, field_history, observations, num_steps, stepper,
-                field_cond, pars_cond, batch_size,
+                field_history=field_history,
+                num_steps=num_steps,
+                stepper=stepper,
+                field_cond=field_cond,
+                pars_cond=pars_cond,
+                batch_size=batch_size,
             )
 
         # Restore the caller-visible devices (no-ops when nothing was moved).
@@ -384,15 +382,16 @@ class BasePosterior(nn.Module):
         steps 10, 20, 30, ... and free-runs 5..9, 11..19, ...  ``None`` starts at
         the first generated step (``len_field_history``).
 
-        FORECAST CORRECTION (``forecast_correction``). The correction lives in
-        ``sample`` (see ``self.forecast_correction``); this argument sets it for
-        the duration of this call only (the previous value is restored after).
-        ``None`` (default) keeps ``self.forecast_correction`` (itself ``None`` by
-        default); a disabled ``ForecastCorrection`` is bit-for-bit unchanged. When enabled, every
-        ASSIMILATED step is corrected inside ``sample`` and the corrected state
-        enters both ``base`` and ``field_history``; free-running steps call the
-        prior directly and are untouched. Diagnostics are reset at the start and
-        tagged with the physical index; the correction object is kept as
+        FORECAST CORRECTION (``forecast_correction``). The corrector lives on
+        the posterior (passed to ``__init__`` as ``forecast_correction`` and run
+        in ``_post_sample``); this argument optionally overrides it for the
+        duration of this call only (the previous value is restored after).
+        ``None`` (default) keeps ``self.forecast_correction``; a disabled
+        corrector is bit-for-bit unchanged. When enabled, every ASSIMILATED step
+        is corrected inside ``_post_sample`` and the corrected state enters both
+        ``base`` and ``field_history``; free-running steps call the prior
+        directly and are untouched. Diagnostics are reset at the start and
+        tagged with the physical index; the corrector is kept as
         ``self.last_forecast_correction``.
         """
         swap = forecast_correction is not None
@@ -467,18 +466,18 @@ class BasePosterior(nn.Module):
                 if _is_assim_step(phys_idx):
                     if correction is not None:
                         correction.current_phys_idx = phys_idx
-                        calls_before = correction._calls
+                        calls_before = self._correction_calls
                     base, field_history = self.sample(
                         base=None if self.gaussian_base else base,
                         field_history=field_history,
                         **cond_input(t_idx),
                         **fixed_input,  # type: ignore[arg-type]
                     )
-                    if correction is not None and correction._calls == calls_before:
+                    if correction is not None and self._correction_calls == calls_before:
                         raise NotImplementedError(
                             f"{type(self).__name__}.sample does not call "
-                            "_apply_forecast_correction; the forecast correction "
-                            "would be silently skipped."
+                            "BasePosterior._post_sample; the corrector would "
+                            "be silently skipped."
                         )
                 else:
                     # Free-running forecast: the trained PRIOR only. The observation at

@@ -51,6 +51,7 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint
 
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
 from scisi.sampling.sde_solvers import euler_maruyama_step
 
@@ -80,6 +81,7 @@ class DFlowPosterior(BasePosterior):
         burn: int = 100,
         guidance_scale: float = 1.0,
         variance: float = 0.05,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """Initialize the D-Flow SGLD posterior.
 
@@ -139,6 +141,7 @@ class DFlowPosterior(BasePosterior):
             likelihood_model=likelihood_model,
             diffusion_term=lambda t: torch.zeros_like(t),
             gaussian_base=True,
+            forecast_correction=forecast_correction,
         )
         self.num_optim_steps = int(num_optim_steps)
         self.step_size = float(step_size)
@@ -304,11 +307,17 @@ class DFlowPosterior(BasePosterior):
 
         base = out
 
-        # Optional forecast-residual correction (default off: no-op), at the same
-        # point as in ``BasePosterior.sample``: before the new state is appended.
-        base = self._apply_forecast_correction(
-            base, field_history, observations, num_steps, stepper,
-            field_cond, pars_cond, batch_size,
+        # Post-sampling hook (runs ``self.forecast_correction`` if enabled), at
+        # the same point as ``BasePosterior.sample``: before updating ``field_history``.
+        base, field_history = self._post_sample(
+            base=base,
+            observations=observations,
+            field_history=field_history,
+            num_steps=num_steps,
+            stepper=stepper,
+            field_cond=field_cond,
+            pars_cond=pars_cond,
+            batch_size=batch_size,
         )
 
         if return_field_history:

@@ -13,6 +13,7 @@ from typing import Callable, Optional
 import torch
 import torch.nn as nn
 
+from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,7 @@ class TMPDPosterior(BasePosterior):
         diffusion_term: Optional[Callable] = None,
         guidance_weight: str = "score_substitution",
         drift_time_shift: float = 0.0,
+        forecast_correction: Optional[BaseCorrector] = None,
     ) -> None:
         """
         Args:
@@ -90,6 +92,8 @@ class TMPDPosterior(BasePosterior):
             guidance_weight: ``"score_substitution"`` (default, faithful TMPD:
                 ``a_tau + 1/2 g^2``) or ``"g_squared"`` (SDA footing, ablation).
             drift_time_shift: See :class:`BasePosterior`.
+            forecast_correction: Optional :class:`BaseCorrector` applied in
+                :meth:`_post_sample`. Defaults to ``None``.
         """
         super(TMPDPosterior, self).__init__(
             model=model,
@@ -97,6 +101,7 @@ class TMPDPosterior(BasePosterior):
             diffusion_term=diffusion_term,
             gaussian_base=True,
             drift_time_shift=drift_time_shift,
+            forecast_correction=forecast_correction,
         )
         if guidance_weight not in GUIDANCE_WEIGHTS:
             raise ValueError(

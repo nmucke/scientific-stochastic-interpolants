@@ -26,3 +26,14 @@ likelihood_model:
 
 posterior_model:
   _target_: scisi.posterior_models.flow_matching_posterior.FlowMatchingPosterior
+  forecast_correction: null
+  # forecast_correction:
+  #   _target_: scisi.posterior_models.forecast_correction.ForecastCorrection
+  #   gain_scale: 1.0
+  #   q_source: online
+  #   forecast_num_steps: null
+  #   localisation:
+  #     _target_: scisi.posterior_models.forecast_correction.grid_localisation
+  #     shape: [1, 128, 128]
+  #     radius: 10.0
+  #     periodic: true
