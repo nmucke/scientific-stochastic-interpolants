@@ -10,6 +10,7 @@ import tqdm
 
 from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
+from scisi.posterior_models.base_smoother import BaseSmoother
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ class DiffusionPosterior(BasePosterior):
         diffusion_term: Optional[Callable] = None,
         resample: bool = True,
         forecast_correction: Optional[BaseCorrector] = None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> None:
         """
         Initialize diffusion posterior.
@@ -47,6 +49,8 @@ class DiffusionPosterior(BasePosterior):
             resample: Kept for backward-compatible signatures (unused).
             forecast_correction: Optional :class:`BaseCorrector` applied in
                 :meth:`_post_sample`. Defaults to ``None``.
+            ancestor_smoothing: Optional :class:`BaseSmoother` applied in
+                :meth:`_pre_sample`. Defaults to ``None``.
         """
         super(DiffusionPosterior, self).__init__(
             model=model,
@@ -54,6 +58,7 @@ class DiffusionPosterior(BasePosterior):
             diffusion_term=diffusion_term,
             gaussian_base=True,
             forecast_correction=forecast_correction,
+            ancestor_smoothing=ancestor_smoothing,
         )
 
     def _one_step(

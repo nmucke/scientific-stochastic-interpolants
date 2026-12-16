@@ -7,6 +7,7 @@ import tqdm
 
 from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
+from scisi.posterior_models.base_smoother import BaseSmoother
 from scisi.sampling.sde_solvers import euler_maruyama_step, heun_step
 
 # Pseudo-time below which the guidance correction is switched off (the
@@ -73,6 +74,7 @@ class FlowMatchingPosterior(BasePosterior):
         diffusion_term: Optional[Callable] = None,
         drift_time_shift: float = 0.0,
         forecast_correction: Optional[BaseCorrector] = None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> None:
         """
         Initialize the flow-matching posterior.
@@ -90,6 +92,8 @@ class FlowMatchingPosterior(BasePosterior):
                 right-endpoint convention, ``0.5`` the midpoint.
             forecast_correction: Optional :class:`BaseCorrector` applied in
                 :meth:`_post_sample`. Defaults to ``None``.
+            ancestor_smoothing: Optional :class:`BaseSmoother` applied in
+                :meth:`_pre_sample`. Defaults to ``None``.
         """
         # The base class would try ``model.interpolation.gamma`` /
         # ``model.diffusion_term`` for a None diffusion, neither of which exists
@@ -108,6 +112,7 @@ class FlowMatchingPosterior(BasePosterior):
             gaussian_base=True,
             drift_time_shift=drift_time_shift,
             forecast_correction=forecast_correction,
+            ancestor_smoothing=ancestor_smoothing,
         )
 
         # SPEC assert (a): FM init needs no Phi_0^obs reweighting; the source

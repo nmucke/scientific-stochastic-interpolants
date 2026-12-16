@@ -15,6 +15,7 @@ import torch.nn as nn
 
 from scisi.posterior_models.base_corrector import BaseCorrector
 from scisi.posterior_models.base_posterior import BasePosterior
+from scisi.posterior_models.base_smoother import BaseSmoother
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,7 @@ class TMPDPosterior(BasePosterior):
         guidance_weight: str = "score_substitution",
         drift_time_shift: float = 0.0,
         forecast_correction: Optional[BaseCorrector] = None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> None:
         """
         Args:
@@ -94,6 +96,8 @@ class TMPDPosterior(BasePosterior):
             drift_time_shift: See :class:`BasePosterior`.
             forecast_correction: Optional :class:`BaseCorrector` applied in
                 :meth:`_post_sample`. Defaults to ``None``.
+            ancestor_smoothing: Optional :class:`BaseSmoother` applied in
+                :meth:`_pre_sample`. Defaults to ``None``.
         """
         super(TMPDPosterior, self).__init__(
             model=model,
@@ -102,6 +106,7 @@ class TMPDPosterior(BasePosterior):
             gaussian_base=True,
             drift_time_shift=drift_time_shift,
             forecast_correction=forecast_correction,
+            ancestor_smoothing=ancestor_smoothing,
         )
         if guidance_weight not in GUIDANCE_WEIGHTS:
             raise ValueError(

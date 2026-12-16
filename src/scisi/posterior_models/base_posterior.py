@@ -10,6 +10,7 @@ import torch.nn as nn
 import tqdm
 
 from scisi.posterior_models.base_corrector import BaseCorrector
+from scisi.posterior_models.base_smoother import BaseSmoother
 from scisi.sampling.sde_solvers import euler_maruyama_step, heun_step
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,13 @@ class BasePosterior(nn.Module):
     #: (a :class:`BaseCorrector` or ``None``). ``None`` (default) or a disabled
     #: corrector is a bit-for-bit no-op.
     forecast_correction: Optional[BaseCorrector] = None
+    #: Whether an enabled ``ancestor_smoothing`` is accepted. Subclasses whose
+    #: ``sample`` permutes members (SMC resampling) set False.
+    supports_ancestor_smoothing: bool = True
+    #: Optional pre-sampling smoother applied inside :meth:`_pre_sample`
+    #: (a :class:`BaseSmoother` or ``None``). ``None`` (default) or a disabled
+    #: smoother is a bit-for-bit no-op.
+    ancestor_smoothing: Optional[BaseSmoother] = None
 
     def __init__(
         self,
@@ -37,6 +45,7 @@ class BasePosterior(nn.Module):
         gaussian_base: bool = False,
         drift_time_shift: float = 0.0,
         forecast_correction: Optional[BaseCorrector] = None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> None:
         """
         Initialize base posterior.
@@ -57,6 +66,10 @@ class BasePosterior(nn.Module):
             forecast_correction: Optional :class:`BaseCorrector` (e.g.
                 :class:`ForecastCorrection`) applied in :meth:`_post_sample` after
                 each assimilated step. Defaults to ``None`` (no correction).
+            ancestor_smoothing: Optional :class:`BaseSmoother` (e.g.
+                :class:`AncestorSmoothing`) applied in :meth:`_pre_sample` before
+                each assimilated step. Defaults to ``None`` (no smoothing).
+                Mutually exclusive with an enabled ``forecast_correction``.
         """
         super(BasePosterior, self).__init__()
 
@@ -76,9 +89,11 @@ class BasePosterior(nn.Module):
 
         self.gaussian_base = gaussian_base
         self.forecast_correction = forecast_correction
+        self.ancestor_smoothing = ancestor_smoothing
         self._correction_calls = 0
-        if self.forecast_correction is not None:
-            self._active_forecast_correction()
+        self._smoother_calls = 0
+        self._active_forecast_correction()
+        self._active_ancestor_smoothing()
 
     @property
     def device(self) -> str:
@@ -103,6 +118,41 @@ class BasePosterior(nn.Module):
         dt: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Actions to be taken after the step."""
+        return base, field_history
+
+    def _pre_sample(
+        self,
+        base: torch.Tensor,
+        observations: torch.Tensor,
+        field_history: torch.Tensor,
+        num_steps: int = 1,
+        stepper: Callable = euler_maruyama_step,
+        field_cond: torch.Tensor | None = None,
+        pars_cond: torch.Tensor | None = None,
+        batch_size: int = MAX_BATCH_SIZE,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Actions to be taken before sampling (Stage 1 ancestor smoothing).
+
+        Applies ``self.ancestor_smoothing`` when set and enabled (bit-for-bit
+        no-op when ``None`` or disabled). For non-Gaussian-base posteriors (SI),
+        syncs ``base`` to the shifted latest slot ``field_history[..., -1]`` so
+        Stage 2 starts from the smoothed ancestor.
+        """
+        smoother = self._active_ancestor_smoothing()
+        if smoother is not None:
+            field_history = smoother.apply(
+                self,
+                field_history=field_history,
+                observations=observations,
+                num_steps=num_steps,
+                stepper=stepper,
+                field_cond=field_cond,
+                pars_cond=pars_cond,
+                batch_size=batch_size,
+            )
+            if not self.gaussian_base:
+                base = field_history[..., -1].clone()
+            self._smoother_calls += 1
         return base, field_history
 
     def _post_sample(
@@ -171,6 +221,41 @@ class BasePosterior(nn.Module):
         if not value.enabled:
             return None
         value.check_supported(self)
+        if (
+            self.ancestor_smoothing is not None
+            and isinstance(self.ancestor_smoothing, BaseSmoother)
+            and self.ancestor_smoothing.enabled
+        ):
+            raise ValueError(
+                "forecast_correction and ancestor_smoothing must not both be "
+                "enabled; they restore the same predictive likelihood factor "
+                "and would double-count the observation."
+            )
+        return value
+
+    def _active_ancestor_smoothing(self) -> Optional[BaseSmoother]:
+        """The enabled ``BaseSmoother`` on ``self`` (support checked), or ``None``."""
+        value = self.ancestor_smoothing
+        if value is None:
+            return None
+        if not isinstance(value, BaseSmoother):
+            raise TypeError(
+                "ancestor_smoothing must be a BaseSmoother or None, got "
+                f"{type(value).__name__}"
+            )
+        if not value.enabled:
+            return None
+        value.check_supported(self)
+        if (
+            self.forecast_correction is not None
+            and isinstance(self.forecast_correction, BaseCorrector)
+            and self.forecast_correction.enabled
+        ):
+            raise ValueError(
+                "forecast_correction and ancestor_smoothing must not both be "
+                "enabled; they restore the same predictive likelihood factor "
+                "and would double-count the observation."
+            )
         return value
 
     def sample(
@@ -200,6 +285,7 @@ class BasePosterior(nn.Module):
                 field_cond=field_cond,
                 pars_cond=pars_cond,
             )
+            ensemble_size = field_history.shape[0]
 
         # Prepare the time
         t_vec = torch.linspace(0, 1, num_steps+1, device=device).unsqueeze(0)
@@ -244,6 +330,21 @@ class BasePosterior(nn.Module):
         field_history = field_history.to(device)
         field_cond = field_cond.to(device) if field_cond is not None else None
         pars_cond = pars_cond.to(device) if pars_cond is not None else None
+
+        # Pre-sampling hook (runs ``self.ancestor_smoothing`` if enabled),
+        # before Stage 2 so the prior conditioning ``field_history`` and, for
+        # non-Gaussian-base (SI) posteriors, ``base`` reflect the smoothed
+        # ancestor. Bit-for-bit no-op when ``None`` or disabled.
+        base, field_history = self._pre_sample(
+            base=base,
+            observations=observations,
+            field_history=field_history,
+            num_steps=num_steps,
+            stepper=stepper,
+            field_cond=field_cond,
+            pars_cond=pars_cond,
+            batch_size=batch_size,
+        )
 
         fixed_input = lambda sl: {
             "field_history": field_history[sl] if field_history is not None else None,
@@ -355,6 +456,7 @@ class BasePosterior(nn.Module):
         assimilate_every: int = 1,
         assimilate_from: int | None = None,
         forecast_correction=None,
+        ancestor_smoothing: Optional[BaseSmoother] = None,
     ) -> torch.Tensor:
         """Sample a trajectory from the diffusion model with posterior drift.
 
@@ -393,10 +495,30 @@ class BasePosterior(nn.Module):
         directly and are untouched. Diagnostics are reset at the start and
         tagged with the physical index; the corrector is kept as
         ``self.last_forecast_correction``.
+
+        ANCESTOR SMOOTHING (``ancestor_smoothing``). The smoother lives on the
+        posterior (passed to ``__init__`` as ``ancestor_smoothing`` and run in
+        ``_pre_sample``); this argument optionally overrides it for the duration
+        of this call only (the previous value is restored after). ``None``
+        (default) keeps ``self.ancestor_smoothing``; a disabled smoother is
+        bit-for-bit unchanged. When enabled, every ASSIMILATED step smooths
+        ``field_history`` (and syncs ``base`` for SI) inside ``_pre_sample``
+        before Stage 2 sampling; free-running steps call the prior directly and
+        are untouched. Diagnostics are reset at the start and tagged with the
+        physical index; the smoother is kept as ``self.last_ancestor_smoothing``.
         """
-        swap = forecast_correction is not None
-        if swap:
-            previous, self.forecast_correction = self.forecast_correction, forecast_correction
+        swap_correction = forecast_correction is not None
+        if swap_correction:
+            previous_correction, self.forecast_correction = (
+                self.forecast_correction,
+                forecast_correction,
+            )
+        swap_smoother = ancestor_smoothing is not None
+        if swap_smoother:
+            previous_smoother, self.ancestor_smoothing = (
+                self.ancestor_smoothing,
+                ancestor_smoothing,
+            )
         try:
             assimilate_every = int(assimilate_every)
             if assimilate_every < 1:
@@ -411,6 +533,11 @@ class BasePosterior(nn.Module):
                 correction.reset()
                 self.last_forecast_correction = correction
 
+            smoother = self._active_ancestor_smoothing()
+            if smoother is not None:
+                smoother.reset()
+                self.last_ancestor_smoothing = smoother
+
             if (ensemble_size > 1) and (field_history.shape[0] == 1):
                 base, field_history, field_cond, pars_cond = self.model._prepare_batch(
                     batch_size=ensemble_size,
@@ -421,7 +548,8 @@ class BasePosterior(nn.Module):
                 )
 
             trajectory = [
-                field_history[..., i].cpu() for i in range(field_history.shape[-1])
+                field_history[..., i].cpu().clone()
+                for i in range(field_history.shape[-1])
             ]
 
             fixed_input = {
@@ -467,6 +595,9 @@ class BasePosterior(nn.Module):
                     if correction is not None:
                         correction.current_phys_idx = phys_idx
                         calls_before = self._correction_calls
+                    if smoother is not None:
+                        smoother.current_phys_idx = phys_idx
+                        smoother_calls_before = self._smoother_calls
                     base, field_history = self.sample(
                         base=None if self.gaussian_base else base,
                         field_history=field_history,
@@ -477,6 +608,15 @@ class BasePosterior(nn.Module):
                         raise NotImplementedError(
                             f"{type(self).__name__}.sample does not call "
                             "BasePosterior._post_sample; the corrector would "
+                            "be silently skipped."
+                        )
+                    if (
+                        smoother is not None
+                        and self._smoother_calls == smoother_calls_before
+                    ):
+                        raise NotImplementedError(
+                            f"{type(self).__name__}.sample does not call "
+                            "BasePosterior._pre_sample; the smoother would "
                             "be silently skipped."
                         )
                 else:
@@ -510,5 +650,7 @@ class BasePosterior(nn.Module):
 
             return torch.stack(trajectory, dim=-1)
         finally:
-            if swap:
-                self.forecast_correction = previous
+            if swap_correction:
+                self.forecast_correction = previous_correction
+            if swap_smoother:
+                self.ancestor_smoothing = previous_smoother
