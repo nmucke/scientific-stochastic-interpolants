@@ -88,11 +88,17 @@ class _WeightedPathBase:
             raise ValueError("time must lie in [0, 1] and be finite")
         return times.tolist()
 
-    def variance(self, s, t) -> torch.Tensor:
-        """Return exact increment variances, with shape [batch, 1]."""
+    def _interval_times(
+        self, s, t, label: str = "increment"
+    ) -> tuple[list[float], list[float]]:
         starts, ends = self._batch_times(s), self._batch_times(t)
         if any(end < start for start, end in zip(starts, ends)):
-            raise ValueError("increment end must not precede its start")
+            raise ValueError(f"{label} end must not precede its start")
+        return starts, ends
+
+    def variance(self, s, t) -> torch.Tensor:
+        """Return exact increment variances, with shape [batch, 1]."""
+        starts, ends = self._interval_times(s, t, "increment")
         values = [self._variance_between(a, b) for a, b in zip(starts, ends)]
         return torch.tensor(values, device=self.device, dtype=self.dtype)[:, None]
 
@@ -106,22 +112,20 @@ class _WeightedPathBase:
 
     def increment(self, s, t) -> torch.Tensor:
         """Return M_t - M_s from the shared realization; zero for s=t."""
-        starts, ends = self._batch_times(s), self._batch_times(t)
-        if any(end < start for start, end in zip(starts, ends)):
-            raise ValueError("increment end must not precede its start")
+        starts, ends = self._interval_times(s, t, "increment")
         # Passing double tensors avoids rounding Python-float lists to float32.
-        starts = torch.tensor(starts, dtype=torch.float64)
-        ends = torch.tensor(ends, dtype=torch.float64)
-        return self.value(ends) - self.value(starts)
+        starts_t = torch.tensor(starts, dtype=torch.float64)
+        ends_t = torch.tensor(ends, dtype=torch.float64)
+        return self.value(ends_t) - self.value(starts_t)
 
     def _feature_interval(self, s, t, num_features):
         """Validate the feature count and interval; return double [B] times."""
         _validate_positive_int(num_features, "num_features")
-        starts = torch.tensor(self._batch_times(s), dtype=torch.float64)
-        ends = torch.tensor(self._batch_times(t), dtype=torch.float64)
-        if (ends < starts).any():
-            raise ValueError("feature interval end must not precede its start")
-        return starts, ends
+        starts, ends = self._interval_times(s, t, "feature interval")
+        return (
+            torch.tensor(starts, dtype=torch.float64),
+            torch.tensor(ends, dtype=torch.float64),
+        )
 
 
 class WeightedBrownianPath(_WeightedPathBase):
@@ -392,7 +396,11 @@ def _gauss_legendre_unit(
     nodes, weights = leggauss(num_modes)
     x = torch.tensor(0.5 * (nodes + 1.0), dtype=torch.float64)
     w = torch.tensor(0.5 * weights, dtype=torch.float64)
-    return x, w, _shifted_legendre(x, num_modes)
+    p_x = _shifted_legendre(x, num_modes)
+    n = torch.arange(num_modes, dtype=torch.float64)
+    quad = (p_x * w).T * (2.0 * n + 1.0)  # [Q, N]
+    signs = (-1.0) ** (n[:, None] + n[None, :])
+    return x, quad, signs
 
 
 def _legendre_chen_matrices(
@@ -410,17 +418,11 @@ def _legendre_chen_matrices(
         raise ValueError("lam must be a scalar or 1D tensor")
     scalar = lam_t.ndim == 0
     lam_1d = lam_t.reshape(-1)
-    x, w, p_x = _gauss_legendre_unit(num_modes)
-    scale = 2.0 * torch.arange(num_modes, dtype=torch.float64) + 1.0
-    quad = (p_x * w).T * scale  # [Q, N]
+    x, quad, signs = _gauss_legendre_unit(num_modes)
     p_lam = _shifted_legendre(lam_1d[:, None] * x[None, :], num_modes)  # [N, M, Q]
     a = torch.tril(p_lam.permute(1, 0, 2) @ quad)
     p_comp = _shifted_legendre((1.0 - lam_1d)[:, None] * x[None, :], num_modes)
     a_comp = torch.tril(p_comp.permute(1, 0, 2) @ quad)
-    idx = torch.arange(num_modes)
-    signs = torch.where(((idx[:, None] + idx[None, :]) % 2) == 0, 1.0, -1.0).to(
-        torch.float64
-    )
     b = signs * a_comp
     if scalar:
         return a[0], b[0]
@@ -438,10 +440,6 @@ def _legendre_start_derivative_matrix(num_modes: int) -> torch.Tensor:
     d = torch.triu(upper, diagonal=1)
     d.diagonal().copy_(-(idx.to(torch.float64) + 1.0))
     return d
-
-
-def _apply_mode_matrix(mat: torch.Tensor, coeff: torch.Tensor) -> torch.Tensor:
-    return (mat @ coeff.reshape(coeff.shape[0], -1)).reshape_as(coeff)
 
 
 class ShiftedLegendreBrownianPath(_WeightedPathBase):
@@ -513,29 +511,21 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
             parent = coeffs[index - 1]
             v_left = self._variance_between(left, time)
             v_right = self._variance_between(time, right)
-            v_total = v_left + v_right
-            if v_total == 0.0:
-                left_c = torch.zeros_like(parent)
-                right_c = torch.zeros_like(parent)
-            elif v_left == 0.0:
-                left_c = torch.zeros_like(parent)
-                right_c = parent
-            elif v_right == 0.0:
-                left_c = parent
-                right_c = torch.zeros_like(parent)
-            else:
-                missing.append((batch, time, index, parent, v_left, v_right, v_total))
+            if v_left == 0.0 or v_right == 0.0:
+                left_c = parent if v_left > 0.0 else torch.zeros_like(parent)
+                right_c = parent if v_right > 0.0 else torch.zeros_like(parent)
+                times.insert(index, time)
+                coeffs[index - 1] = left_c
+                coeffs.insert(index, right_c)
+                indices[batch] = index
                 continue
-            times.insert(index, time)
-            coeffs[index - 1] = left_c
-            coeffs.insert(index, right_c)
-            indices[batch] = index
+            missing.append((batch, time, index, parent, v_left, v_right))
 
         if missing:
             m = len(missing)
             v_left = torch.tensor([item[4] for item in missing], dtype=torch.float64)
             v_right = torch.tensor([item[5] for item in missing], dtype=torch.float64)
-            v_total = torch.tensor([item[6] for item in missing], dtype=torch.float64)
+            v_total = v_left + v_right
             lam = v_left / v_total
             a, b_mat = _legendre_chen_matrices(lam, self.num_modes)
             mode_weights = 2.0 * torch.arange(self.num_modes, dtype=torch.float64) + 1.0
@@ -572,26 +562,12 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
 
     def value(self, t) -> torch.Tensor:
         """Query M_t, preserving the exact Gaussian joint law with cached values."""
-        query = self._batch_times(t)
-        indices = self._ensure_times(query)
-        result = []
-        for batch, index in enumerate(indices):
-            assert index is not None
-            if index == 0:
-                result.append(
-                    torch.zeros(self.shape[1:], device=self.device, dtype=self.dtype)
-                )
-            else:
-                result.append(
-                    torch.stack([c[0] for c in self._coeffs[batch][:index]]).sum(dim=0)
-                )
-        return torch.stack(result)
+        return self.increment(0.0, t)
 
     def increment(self, s, t) -> torch.Tensor:
         """Return M_t - M_s directly from elementary mode-0 increments; zero for s=t."""
-        starts, ends = self._batch_times(s), self._batch_times(t)
-        if any(end < start for start, end in zip(starts, ends)):
-            raise ValueError("increment end must not precede its start")
+        starts, ends = self._interval_times(s, t, "increment")
+        # Inserting ends after starts cannot shift start_indices because s < t.
         start_indices = self._ensure_times(
             [a if a < b else None for a, b in zip(starts, ends)]
         )
@@ -615,6 +591,7 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
     def _features_on_interval(
         self, starts: list[float], ends: list[float]
     ) -> torch.Tensor:
+        # Inserting ends after starts cannot shift start_indices because s < t.
         start_indices = self._ensure_times(
             [a if a < b else None for a, b in zip(starts, ends)]
         )
@@ -650,7 +627,9 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
                     a_t, b_t = torch.stack((a, b_mat), dim=0).to(
                         device=self.device, dtype=self.dtype
                     )
-                    acc = _apply_mode_matrix(a_t, acc) + _apply_mode_matrix(b_t, c_next)
+                    acc = torch.einsum("nm,m...->n...", a_t, acc) + torch.einsum(
+                        "nm,m...->n...", b_t, c_next
+                    )
                 v_acc = v_total
             result.append(acc)
         return torch.stack(result).reshape(self.shape[0], -1, *self.shape[2:])

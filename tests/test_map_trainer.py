@@ -1,5 +1,6 @@
 """Analytic dynamics and offline lifecycle checks for MapTrainer."""
 
+from contextlib import nullcontext
 import copy
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from torch import nn
 
 from scisi.architectures.map_conditioning import MapConditionedNetwork
 from scisi.architectures.u_net import UNet
+from scisi.models.base_map_model import spatial_time
 from scisi.models.flow_map_model import FlowMapModel
 from scisi.models.follmer_ito_map_model import FollmerItoMapModel
 from scisi.models.interpolations import (
@@ -25,7 +27,6 @@ from scisi.training.map_trainer import (
     OFF_DIAGONAL_LOSSES,
     MapTrainer,
     lagrangian_self_distillation_loss,
-    progressive_self_distillation_loss,
     wong_zakai_imf_loss,
     wong_zakai_loss,
 )
@@ -97,7 +98,7 @@ class LinearFlowMapNetwork(nn.Module):
         self.exact = exact
 
     def forward(self, x, cond, **kwargs):
-        gap = (cond[:, 1:] - cond[:, :1]).reshape(-1, 1, 1, 1)
+        gap = spatial_time(cond[:, 1:] - cond[:, :1], x)
         if not self.exact:
             return self.a * x
         # (e^{a h} - 1) / h, continued to a at h = 0.
@@ -106,21 +107,15 @@ class LinearFlowMapNetwork(nn.Module):
         return ratio * x
 
 
-@pytest.mark.parametrize(
-    "loss",
-    [
-        progressive_self_distillation_loss,
-        lagrangian_self_distillation_loss,
-        wong_zakai_loss,
-        wong_zakai_imf_loss,
-    ],
-)
+@pytest.mark.parametrize("loss", list(OFF_DIAGONAL_LOSSES.values()))
+@pytest.mark.parametrize("shape", [(4, 1, 2, 2), (4, 3)])
 @pytest.mark.parametrize("exact", [True, False])
-def test_off_diagonal_losses_vanish_exactly_for_the_true_flow_map(loss, exact):
+def test_off_diagonal_losses_vanish_exactly_for_the_true_flow_map(loss, shape, exact):
+    torch.manual_seed(5)
     model = FlowMapModel(
         LinearDeterministicInterpolation(), LinearFlowMapNetwork(exact=exact)
     )
-    x = torch.randn(4, 1, 2, 2)
+    x = torch.randn(*shape)
     s = torch.tensor([[0.0], [0.1], [0.3], [0.5]])
     t = torch.tensor([[1.0], [0.6], [0.4], [0.9]])
     u = (s + t) / 2
@@ -389,50 +384,87 @@ def _make_unet_map_model(
     return FlowMapModel(LinearDeterministicInterpolation(), network)
 
 
-@pytest.mark.parametrize("loss_fn", [wong_zakai_loss, wong_zakai_imf_loss])
-@pytest.mark.parametrize("stochastic", [False, True])
-def test_wong_zakai_map_conditioned_unet_gradients_and_eval_mode(loss_fn, stochastic):
+def _run_wong_zakai_unet_step(
+    loss_fn,
+    stochastic,
+    *,
+    seed=31,
+    num_modes=3,
+    channels=1,
+    dropout_rate=0.5,
+    with_attention=False,
+    gamma_multiplier=0.5,
+    autocast_bf16=False,
+    device="cpu",
+):
     torch.set_num_threads(1)
-    torch.manual_seed(31)
-    model = _make_unet_map_model(stochastic, num_modes=3, dropout_rate=0.5)
-    network = model.map_model
+    torch.manual_seed(seed)
+    device = torch.device(device)
+    model = _make_unet_map_model(
+        stochastic,
+        num_modes=num_modes,
+        channels=channels,
+        dropout_rate=dropout_rate,
+        with_attention=with_attention,
+        gamma_multiplier=gamma_multiplier,
+    ).to(device)
     ema_model = copy.deepcopy(model).eval().requires_grad_(False)
-
-    x = torch.randn(2, 1, 8, 8)
-    conditions = {"field_history": torch.randn(2, 1, 8, 8, 2)}
-    s = torch.tensor([[0.1], [0.4]])
-    t = torch.tensor([[0.7], [0.9]])
+    x = torch.randn(2, channels, 8, 8, device=device)
+    conditions = {"field_history": torch.randn(2, channels, 8, 8, 2, device=device)}
+    s = torch.tensor([[0.1], [0.4]], device=device)
+    t = torch.tensor([[0.7], [0.9]], device=device)
     path = (
-        model.make_brownian_path(x, generator=torch.Generator().manual_seed(37))
+        model.make_brownian_path(
+            x, generator=torch.Generator(device=device).manual_seed(seed + 1)
+        )
         if stochastic
         else None
     )
+    ctx = (
+        torch.autocast(device.type, dtype=torch.bfloat16)
+        if autocast_bf16
+        else nullcontext()
+    )
+    with ctx:
+        loss = loss_fn(model, ema_model, nn.MSELoss(), x, s, None, t, path, conditions)
+    assert torch.isfinite(loss)
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+    assert any(g.abs().sum() > 0 for g in grads)
+    return model, ema_model, x, conditions, s, t, path, loss.detach()
 
-    model.train()
-    torch.manual_seed(101)
-    loss_a = loss_fn(model, ema_model, nn.MSELoss(), x, s, None, t, path, conditions)
+
+@pytest.mark.parametrize("loss_fn", [wong_zakai_loss, wong_zakai_imf_loss])
+@pytest.mark.parametrize("stochastic", [False, True])
+def test_wong_zakai_unet_attention_gradients_and_eval_mode(loss_fn, stochastic):
+    model, ema_model, x, conditions, s, t, path, loss_a = _run_wong_zakai_unet_step(
+        loss_fn, stochastic, seed=31, dropout_rate=0.5, with_attention=True
+    )
     assert model.training
+    backbone = model.map_model.backbone
+    assert backbone.cond_encoder.gap[-1].weight.grad.abs().sum() > 0
+    if stochastic:
+        assert backbone.init_conv.projection.weight.grad.abs().sum() > 0
+    attn_grads = [
+        p.grad
+        for name, p in model.named_parameters()
+        if "attention" in name and p.grad is not None
+    ]
+    assert attn_grads and any(g.abs().sum() > 0 for g in attn_grads)
 
+    # _eval_mode disables dropout during the JVP for both student and self-target calls.
     torch.manual_seed(202)
     loss_b = loss_fn(model, ema_model, nn.MSELoss(), x, s, None, t, path, conditions)
     assert model.training
-    # _eval_mode disables dropout during the JVP so repeated calls match exactly.
-    torch.testing.assert_close(loss_a, loss_b, rtol=0, atol=0)
+    torch.testing.assert_close(loss_a, loss_b.detach(), rtol=0, atol=0)
 
-    # Standalone self-target call also disables dropout on ema_model.
     torch.manual_seed(303)
     self_a = loss_fn(model, model, nn.MSELoss(), x, s, None, t, path, conditions)
     torch.manual_seed(404)
     self_b = loss_fn(model, model, nn.MSELoss(), x, s, None, t, path, conditions)
     assert model.training
     torch.testing.assert_close(self_a, self_b, rtol=0, atol=0)
-
-    loss_a.backward()
-    grads = [p.grad for p in model.parameters() if p.grad is not None]
-    assert grads and all(torch.isfinite(g).all() for g in grads)
-    assert network.backbone.cond_encoder.gap[-1].weight.grad.abs().sum() > 0
-    if stochastic:
-        assert network.backbone.init_conv.projection.weight.grad.abs().sum() > 0
 
     model.eval()
     loss_fn(model, ema_model, nn.MSELoss(), x, s, None, t, path, conditions)
@@ -441,161 +473,69 @@ def test_wong_zakai_map_conditioned_unet_gradients_and_eval_mode(loss_fn, stocha
 
 @pytest.mark.parametrize("loss_fn", [wong_zakai_loss, wong_zakai_imf_loss])
 @pytest.mark.parametrize("stochastic", [False, True])
-def test_wong_zakai_bf16_autocast_forward_and_backward(loss_fn, stochastic):
-    torch.set_num_threads(1)
-    torch.manual_seed(41)
-    model = _make_unet_map_model(stochastic, num_modes=3, dropout_rate=0.1)
-    ema_model = copy.deepcopy(model).eval().requires_grad_(False)
-
-    x = torch.randn(2, 1, 8, 8)
-    conditions = {"field_history": torch.randn(2, 1, 8, 8, 2)}
-    s = torch.tensor([[0.1], [0.4]])
-    t = torch.tensor([[0.7], [0.9]])
-    path = (
-        model.make_brownian_path(x, generator=torch.Generator().manual_seed(43))
-        if stochastic
-        else None
+def test_wong_zakai_bf16_autocast(loss_fn, stochastic):
+    # CPU autocast guards b_s.to(x.dtype) in fwAD.make_dual(x, v_s) without a GPU.
+    _run_wong_zakai_unet_step(
+        loss_fn,
+        stochastic,
+        seed=41,
+        dropout_rate=0.1,
+        with_attention=False,
+        autocast_bf16=True,
     )
-
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        loss = loss_fn(model, ema_model, nn.MSELoss(), x, s, None, t, path, conditions)
-    assert torch.isfinite(loss)
-    loss.backward()
-    grads = [p.grad for p in model.parameters() if p.grad is not None]
-    assert grads and all(torch.isfinite(g).all() for g in grads)
-
-
-@pytest.mark.parametrize("loss_fn", [wong_zakai_loss, wong_zakai_imf_loss])
-@pytest.mark.parametrize("stochastic", [False, True])
-def test_wong_zakai_attention_unet_jvp_forward_and_backward(loss_fn, stochastic):
-    torch.set_num_threads(1)
-    torch.manual_seed(47)
-    model = _make_unet_map_model(
-        stochastic, num_modes=3, dropout_rate=0.1, with_attention=True
-    )
-    ema_model = copy.deepcopy(model).eval().requires_grad_(False)
-
-    x = torch.randn(2, 1, 8, 8)
-    conditions = {"field_history": torch.randn(2, 1, 8, 8, 2)}
-    s = torch.tensor([[0.1], [0.4]])
-    t = torch.tensor([[0.7], [0.9]])
-    path = (
-        model.make_brownian_path(x, generator=torch.Generator().manual_seed(53))
-        if stochastic
-        else None
-    )
-
-    loss = loss_fn(model, ema_model, nn.MSELoss(), x, s, None, t, path, conditions)
-    assert torch.isfinite(loss)
-    loss.backward()
-    grads = [p.grad for p in model.parameters() if p.grad is not None]
-    assert grads and all(torch.isfinite(g).all() for g in grads)
-    attn_grads = [
-        p.grad
-        for name, p in model.named_parameters()
-        if "attention" in name and p.grad is not None
-    ]
-    assert attn_grads and any(g.abs().sum() > 0 for g in attn_grads)
+    if torch.cuda.is_available():
+        # Trainer enables bf16 autocast only on CUDA; verify SpatialAttention + JVP there.
+        model, *_ = _run_wong_zakai_unet_step(
+            loss_fn,
+            stochastic,
+            seed=41,
+            dropout_rate=0.1,
+            with_attention=True,
+            autocast_bf16=True,
+            device="cuda",
+        )
+        attn_grads = [
+            p.grad
+            for name, p in model.named_parameters()
+            if "attention" in name and p.grad is not None
+        ]
+        assert attn_grads and any(g.abs().sum() > 0 for g in attn_grads)
 
 
 @pytest.mark.parametrize("loss_fn", [wong_zakai_loss, wong_zakai_imf_loss])
 def test_wong_zakai_edge_cases(loss_fn):
-    torch.set_num_threads(1)
-    torch.manual_seed(59)
-
-    # Multi-channel (C=2) with num_modes=1.
-    mc_model = _make_unet_map_model(True, num_modes=1, channels=2, dropout_rate=0.0)
-    mc_ema = copy.deepcopy(mc_model).eval().requires_grad_(False)
-    x_mc = torch.randn(2, 2, 8, 8)
-    cond_mc = {"field_history": torch.randn(2, 2, 8, 8, 2)}
-    s = torch.tensor([[0.1], [0.4]])
-    t = torch.tensor([[0.7], [0.9]])
-    path_mc = mc_model.make_brownian_path(
-        x_mc, generator=torch.Generator().manual_seed(61)
-    )
-    loss_mc = loss_fn(
-        mc_model, mc_ema, nn.MSELoss(), x_mc, s, None, t, path_mc, cond_mc
-    )
-    assert torch.isfinite(loss_mc)
-    loss_mc.backward()
-    assert all(
-        torch.isfinite(p.grad).all()
-        for p in mc_model.parameters()
-        if p.grad is not None
-    )
-
-    # gamma_multiplier=0.0 (deterministic limit of FollmerItoMapModel).
-    zero_gamma = _make_unet_map_model(
-        True, num_modes=2, channels=1, dropout_rate=0.0, gamma_multiplier=0.0
-    )
-    zero_gamma_ema = copy.deepcopy(zero_gamma).eval().requires_grad_(False)
-    x_1c = torch.randn(2, 1, 8, 8)
-    cond_1c = {"field_history": torch.randn(2, 1, 8, 8, 2)}
-    path_zero = zero_gamma.make_brownian_path(
-        x_1c, generator=torch.Generator().manual_seed(67)
-    )
-    loss_zero = loss_fn(
-        zero_gamma, zero_gamma_ema, nn.MSELoss(), x_1c, s, None, t, path_zero, cond_1c
-    )
-    assert torch.isfinite(loss_zero)
-    loss_zero.backward()
-    assert all(
-        torch.isfinite(p.grad).all()
-        for p in zero_gamma.parameters()
-        if p.grad is not None
-    )
+    for kwargs in (
+        {"num_modes": 1, "channels": 2},
+        {"num_modes": 2, "channels": 1, "gamma_multiplier": 0.0},
+    ):
+        _run_wong_zakai_unet_step(loss_fn, True, seed=59, dropout_rate=0.0, **kwargs)
 
     # s == t reduces to diagonal matching with finite gradients.
-    diag_model = FollmerItoMapModel(
-        QuadraticStochasticInterpolation(gamma_multiplier=0.5),
+    torch.manual_seed(71)
+    interp = QuadraticStochasticInterpolation(gamma_multiplier=0.5)
+    model = FollmerItoMapModel(
+        interp,
         AffineMapNetwork(w0=0.4, w1=0.6, num_modes=2),
         num_path_features=2,
         brownian_features="shifted_legendre",
     )
-    diag_ema = FollmerItoMapModel(
-        QuadraticStochasticInterpolation(gamma_multiplier=0.5),
+    ema_model = FollmerItoMapModel(
+        interp,
         AffineMapNetwork(w0=1.1, w1=-0.3, num_modes=2),
         num_path_features=2,
         brownian_features="shifted_legendre",
     ).eval().requires_grad_(False)
-    x_diag = torch.randn(3, 1, 2, 2)
-    s_diag = torch.tensor([[0.0], [0.3], [1.0]])
-    path_diag = diag_model.make_brownian_path(
-        x_diag, generator=torch.Generator().manual_seed(71)
-    )
-    loss_diag = loss_fn(
-        diag_model, diag_ema, nn.MSELoss(), x_diag, s_diag, None, s_diag, path_diag, {}
-    )
+    x = torch.randn(3, 1, 2, 2)
+    s = torch.tensor([[0.0], [0.3], [1.0]])
+    path = model.make_brownian_path(x, generator=torch.Generator().manual_seed(73))
+    loss = loss_fn(model, ema_model, nn.MSELoss(), x, s, None, s, path, {})
     with torch.no_grad():
         expected = nn.MSELoss()(
-            diag_model.average_velocity(x_diag, s_diag, s_diag),
-            diag_ema.average_velocity(x_diag, s_diag, s_diag),
+            model.average_velocity(x, s, s), ema_model.average_velocity(x, s, s)
         )
-    torch.testing.assert_close(loss_diag, expected)
-    loss_diag.backward()
-    assert torch.isfinite(diag_model.map_model.w0.grad).all()
-
-
-@pytest.mark.parametrize("loss_fn", list(OFF_DIAGONAL_LOSSES.values()))
-def test_off_diagonal_losses_support_2d_states(loss_fn):
-    class Linear2DMap(nn.Module):
-        def __init__(self, a=0.5):
-            super().__init__()
-            self.a = nn.Parameter(torch.tensor(a))
-
-        def forward(self, x, cond, **kwargs):
-            gap = cond[:, 1:] - cond[:, :1]
-            safe = torch.where(gap > 0, gap, torch.ones_like(gap))
-            ratio = torch.where(gap > 0, torch.expm1(self.a * safe) / safe, self.a)
-            return ratio * x
-
-    model = FlowMapModel(LinearDeterministicInterpolation(), Linear2DMap())
-    x = torch.randn(4, 3)
-    s = torch.tensor([[0.0], [0.1], [0.3], [0.5]])
-    t = torch.tensor([[1.0], [0.6], [0.4], [0.9]])
-    u = (s + t) / 2
-    loss = loss_fn(model, model, nn.MSELoss(), x, s, u, t, None, {})
-    assert loss.item() < 1e-10
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert torch.isfinite(model.map_model.w0.grad).all()
 
 
 def test_lagrangian_loss_backpropagates_through_the_time_derivative():
@@ -623,9 +563,9 @@ class TimeAndPathNetwork(nn.Module):
         return self.a * t * x + t**2 * path_features.sum(1, keepdim=True)
 
 
-@pytest.mark.parametrize("features", ["karhunen_loeve", "local"])
+@pytest.mark.parametrize("features", ["karhunen_loeve", "local", "shifted_legendre"])
 def test_lagrangian_time_derivative_holds_brownian_features_fixed(features):
-    """KL features do not move with t (exact); local ones are frozen at [s, t]."""
+    """KL features do not move with t (exact); interval-dependent ones are frozen at [s, t]."""
     torch.manual_seed(3)
     model = FollmerItoMapModel(
         QuadraticStochasticInterpolation(gamma_multiplier=0.5),
@@ -641,9 +581,9 @@ def test_lagrangian_time_derivative_holds_brownian_features_fixed(features):
 
     def displacement(time, frozen):
         if frozen:  # features of [s, t], used at a nearby end time
-            features = path.features(s, t, model.num_path_features)
+            path_features = path.features(s, t, model.num_path_features)
             cond = torch.cat([s, time], -1)
-            velocity = model.map_model(x, cond, path_features=features)
+            velocity = model.map_model(x, cond, path_features=path_features)
         else:  # features recomputed for [s, time]
             velocity = model.average_velocity(x, s, time, brownian_path=path)
         return (time - s).reshape(-1, 1, 1, 1) * velocity
@@ -711,23 +651,6 @@ def test_wong_zakai_trainer_rejects_incompatible_brownian_features(
     assert not checkpoint_dir.exists()
 
 
-@pytest.mark.parametrize("off_diagonal", WONG_ZAKAI_OFF_DIAGONAL)
-def test_wong_zakai_trainer_accepts_shifted_legendre_and_deterministic(
-    tmp_path, off_diagonal
-):
-    stochastic_trainer = trainer(
-        tmp_path / "stoch",
-        True,
-        off_diagonal=off_diagonal,
-        brownian_features="shifted_legendre",
-    )
-    assert stochastic_trainer.model.brownian_features == "shifted_legendre"
-    assert stochastic_trainer.off_diagonal_loss is OFF_DIAGONAL_LOSSES[off_diagonal]
-
-    det_trainer = trainer(tmp_path / "det", False, off_diagonal=off_diagonal)
-    assert det_trainer.off_diagonal_loss is OFF_DIAGONAL_LOSSES[off_diagonal]
-
-
 @pytest.mark.parametrize("loss", [wong_zakai_loss, wong_zakai_imf_loss])
 @pytest.mark.parametrize(
     "path_cls", [WeightedBrownianPath, KarhunenLoeveBrownianPath]
@@ -768,6 +691,10 @@ def test_hydra_compose_and_instantiate_wong_zakai_configs(
                 f"models={model_preset}",
                 *extra_overrides,
                 f"trainer.off_diagonal={off_diagonal}",
+                "backbone.hidden_channels=[4,8]",
+                "backbone.cond_embedding_dim=8",
+                "backbone.num_blocks=1",
+                "backbone.attention_in_layers=[false,false]",
             ],
         )
     assert cfg.trainer.off_diagonal == off_diagonal

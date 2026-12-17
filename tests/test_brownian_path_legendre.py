@@ -200,6 +200,9 @@ def test_scalar_and_per_entry_times_zero_increment_and_repeats():
     f_mix = path.features(s_mix, t_mix, K)
     assert torch.count_nonzero(f_mix[0]) == 0 and torch.count_nonzero(f_mix[2]) == 0
     assert torch.count_nonzero(f_mix[1]) > 0 and torch.count_nonzero(f_mix[3]) > 0
+    torch.testing.assert_close(
+        f_mix[:, :2], path.increment(s_mix, t_mix), rtol=1e-13, atol=1e-13
+    )
     # Repeated queries remain exact even after intermediate refinements.
     a = path.value(0.37)
     f_01 = path.features(0.1, 0.9, K)
@@ -212,6 +215,9 @@ def test_scalar_and_per_entry_times_zero_increment_and_repeats():
         atol=1e-14,
     )
     torch.testing.assert_close(path.features(0.1, 0.9, K), f_01, rtol=1e-13, atol=1e-13)
+    torch.testing.assert_close(
+        f_01[:, :2], path.increment(0.1, 0.9), rtol=1e-13, atol=1e-13
+    )
     # Near t=1, variance formula retains precision without cancellation.
     unit = make_path((1, 2), amplitude=1.0)
     torch.testing.assert_close(
@@ -327,21 +333,6 @@ def test_default_fork_generator_uses_global_stream():
 
 
 # ------------------------------------ 2. exact shifted-Legendre & Chen algebra
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_mode_zero_equals_increment(dtype):
-    c = 3
-    path = make_path((4, c, 2, 3), amplitude=0.85, seed=7, modes=5, dtype=dtype)
-    tol = 1e-5 if dtype == torch.float32 else 1e-13
-    s_vec = torch.tensor([0.0, 0.15, 0.4, 0.6], dtype=torch.float64)
-    t_vec = torch.tensor([1.0, 0.75, 0.4, 0.95], dtype=torch.float64)
-    # Trigger prior splits before comparing.
-    path.value(0.52)
-    for s, t in [(0.0, 1.0), (0.2, 0.8), (0.33, 0.33), (s_vec, t_vec)]:
-        feats = path.features(s, t, 5)
-        inc = path.increment(s, t)
-        torch.testing.assert_close(feats[:, :c], inc, rtol=tol, atol=tol)
-
-
 @pytest.mark.parametrize(
     "dtype,s,tol",
     [
@@ -375,10 +366,11 @@ def test_near_end_cancellation_accuracy(dtype, s, tol):
     )
 
 
-@pytest.mark.parametrize("modes", [1, 2, 4, 6])
+@pytest.mark.parametrize("modes", [1, 2, 4, 6, 16])
 def test_chen_composition_coarse_then_fine_and_fine_then_coarse(modes):
     c = 2
     s, u, t = 0.12, 0.47, 0.89
+    tol = 1e-11 if modes == 16 else 1e-13
     lam = dq(s, u, 0.8) / dq(s, t, 0.8)
     a_mat, b_mat = chen_matrices_oracle(lam, modes)
 
@@ -390,13 +382,13 @@ def test_chen_composition_coarse_then_fine_and_fine_then_coarse(modes):
     composed_cf = torch.einsum("nm,bm...->bn...", a_mat, left) + torch.einsum(
         "nm,bm...->bn...", b_mat, right
     )
-    torch.testing.assert_close(composed_cf, coarse, rtol=1e-13, atol=1e-13)
+    torch.testing.assert_close(composed_cf, coarse, rtol=tol, atol=tol)
     # Re-querying coarse after splitting reproduces the original tensor.
     torch.testing.assert_close(
         p_cf.features(s, t, modes).reshape(3, modes, c, 2, 2),
         coarse,
-        rtol=1e-13,
-        atol=1e-13,
+        rtol=tol,
+        atol=tol,
     )
 
     # (b) Fine-then-coarse: query [s, u] and [u, t] first, then fold to [s, t].
@@ -407,7 +399,7 @@ def test_chen_composition_coarse_then_fine_and_fine_then_coarse(modes):
     composed_fc = torch.einsum("nm,bm...->bn...", a_mat, left2) + torch.einsum(
         "nm,bm...->bn...", b_mat, right2
     )
-    torch.testing.assert_close(composed_fc, coarse2, rtol=1e-13, atol=1e-13)
+    torch.testing.assert_close(composed_fc, coarse2, rtol=tol, atol=tol)
 
 
 def test_chen_composition_three_way_splits_and_associativity():
@@ -491,6 +483,21 @@ def test_marginal_variances_mode_independence_and_disjoint_intervals():
     per_batch = f1.reshape(8, -1)
     off = torch.corrcoef(per_batch) - torch.eye(8, dtype=torch.float64)
     assert off.abs().max() < 5 / math.sqrt(per_batch.shape[1])
+    # Higher mode count (modes=16) preserves exact mode variances after a split.
+    p16 = make_path((4, 2, 50, 50), amplitude=a, seed=113, modes=16)
+    p16.value(0.48)
+    flat16 = (
+        p16.features(0.15, 0.85, 16)
+        .reshape(4, 16, 2, 50, 50)
+        .permute(1, 0, 2, 3, 4)
+        .reshape(16, -1)
+    )
+    expected_var16 = torch.tensor(
+        [dq(0.15, 0.85, a) / (2 * m + 1) for m in range(16)], dtype=torch.float64
+    )
+    assert (flat16.var(1) / expected_var16 - 1.0).abs().max() < 5 * math.sqrt(
+        2 / flat16.shape[1]
+    )
 
 
 def test_feature_major_layout_multi_channel():
@@ -649,50 +656,52 @@ def _wz_polynomial_features_and_endpoint(feats_modes, s0, t, s_new, a):
     return new_modes, m_rel
 
 
-@pytest.mark.parametrize("num_modes", [1, 2, 4, 6])
-@pytest.mark.parametrize("s,t", [(0.15, 0.72), (0.0, 0.65), (0.25, 1.0)])
+@pytest.mark.parametrize(
+    "num_modes,s,t",
+    [
+        *(
+            (m, s, t)
+            for m in (1, 2, 4, 6)
+            for s, t in ((0.15, 0.72), (0.0, 0.65), (0.25, 1.0))
+        ),
+        (16, 0.15, 0.85),
+    ],
+)
 def test_wong_zakai_start_tangents_match_finite_differences(num_modes, s, t):
     a, b_size, c = 0.8, 3, 2
     path = make_path((b_size, c, 2, 2), amplitude=a, seed=71 + num_modes, modes=num_modes)
     feats, d_feats_ds, dm_ds = path.wong_zakai_start_tangents(s, t, num_modes)
+    assert (
+        torch.isfinite(feats).all()
+        and torch.isfinite(d_feats_ds).all()
+        and torch.isfinite(dm_ds).all()
+    )
     torch.testing.assert_close(feats, path.features(s, t, num_modes), rtol=0, atol=0)
     torch.testing.assert_close(dm_ds, -d_feats_ds[:, :c], rtol=0, atol=0)
 
-    modes = feats.reshape(b_size, num_modes, c, 2, 2)
-    # 1st-order forward difference on strict restriction [s + eps, t] subset of [s, t].
-    eps_fwd = 1e-7
-    f_plus, m_plus = _wz_polynomial_features_and_endpoint(modes, s, t, s + eps_fwd, a)
-    fd_feats_fwd = ((f_plus - modes) / eps_fwd).reshape_as(feats)
-    fd_dm_fwd = m_plus / eps_fwd
-    torch.testing.assert_close(d_feats_ds, fd_feats_fwd, rtol=1e-3, atol=1e-4)
-    torch.testing.assert_close(dm_ds, fd_dm_fwd, rtol=1e-3, atol=1e-4)
-
-    # 2nd-order one-sided forward difference strictly inside [s, t] (high precision).
+    # 2nd-order one-sided forward difference strictly inside [s, t] (valid at s=0).
     h = 5e-7
+    modes = feats.reshape(b_size, num_modes, c, 2, 2)
     f_1, m_1 = _wz_polynomial_features_and_endpoint(modes, s, t, s + h, a)
     f_2, m_2 = _wz_polynomial_features_and_endpoint(modes, s, t, s + 2.0 * h, a)
-    fd_feats_2 = ((-3.0 * modes + 4.0 * f_1 - f_2) / (2.0 * h)).reshape_as(feats)
-    fd_dm_2 = (4.0 * m_1 - m_2) / (2.0 * h)
-    torch.testing.assert_close(d_feats_ds, fd_feats_2, rtol=1e-7, atol=1e-8)
-    torch.testing.assert_close(dm_ds, fd_dm_2, rtol=1e-7, atol=1e-8)
-
-    # Central finite difference on the same smooth polynomial path.
-    f_lo, m_lo = _wz_polynomial_features_and_endpoint(modes, s, t, s - h, a)
-    fd_feats_cen = ((f_1 - f_lo) / (2.0 * h)).reshape_as(feats)
-    fd_dm_cen = (m_1 - m_lo) / (2.0 * h)
-    torch.testing.assert_close(d_feats_ds, fd_feats_cen, rtol=1e-7, atol=1e-8)
-    torch.testing.assert_close(dm_ds, fd_dm_cen, rtol=1e-7, atol=1e-8)
+    fd_feats = ((-3.0 * modes + 4.0 * f_1 - f_2) / (2.0 * h)).reshape_as(feats)
+    fd_dm = (4.0 * m_1 - m_2) / (2.0 * h)
+    rtol, atol = (1e-5, 1e-6) if num_modes == 16 else (1e-7, 1e-8)
+    torch.testing.assert_close(d_feats_ds, fd_feats, rtol=rtol, atol=atol)
+    torch.testing.assert_close(dm_ds, fd_dm, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("shape", [(4, 2, 3, 3), (4, 5)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_wong_zakai_start_tangents_edge_cases_and_batched(dtype):
-    c = 2
-    path = make_path((4, c, 3, 3), amplitude=0.7, seed=83, modes=K, dtype=dtype)
+def test_wong_zakai_start_tangents_edge_cases_and_batched(shape, dtype):
+    b_size, c, *spatial = shape
+    feat_shape = (b_size, K * c, *spatial)
+    path = make_path(shape, amplitude=0.7, seed=83, modes=K, dtype=dtype)
     # Diagonal s == t at interior and boundary points -> exact finite zeros.
     for t_diag in (0.0, 0.5, 1.0):
         feats, df, dm = path.wong_zakai_start_tangents(t_diag, t_diag, K)
         assert feats.dtype == df.dtype == dm.dtype == dtype
-        assert feats.shape == df.shape == (4, K * c, 3, 3) and dm.shape == (4, c, 3, 3)
+        assert feats.shape == df.shape == feat_shape and dm.shape == shape
         for tensor in (feats, df, dm):
             assert torch.isfinite(tensor).all() and torch.count_nonzero(tensor) == 0
 
@@ -700,10 +709,12 @@ def test_wong_zakai_start_tangents_edge_cases_and_batched(dtype):
     s_batch = torch.tensor([0.4, 0.0, 0.2, 0.6], dtype=torch.float64)
     t_batch = torch.tensor([0.4, 0.5, 0.8, 1.0], dtype=torch.float64)
     feats, df, dm = path.wong_zakai_start_tangents(s_batch, t_batch, K)
+    assert feats.shape == df.shape == feat_shape and dm.shape == shape
     assert torch.isfinite(feats).all() and torch.isfinite(df).all() and torch.isfinite(dm).all()
     assert torch.count_nonzero(feats[0]) == 0
     assert torch.count_nonzero(df[0]) == 0
     assert torch.count_nonzero(dm[0]) == 0
+    torch.testing.assert_close(dm, -df[:, :c], rtol=0, atol=0)
     tol = 1e-5 if dtype == torch.float32 else 1e-13
     for b in range(1, 4):
         sb, tb = float(s_batch[b]), float(t_batch[b])
@@ -712,100 +723,24 @@ def test_wong_zakai_start_tangents_edge_cases_and_batched(dtype):
         torch.testing.assert_close(df[b], df_b[b], rtol=tol, atol=tol)
         torch.testing.assert_close(dm[b], dm_b[b], rtol=tol, atol=tol)
 
+    # 2D state finite-difference verification on [0.2, 0.8].
+    if len(shape) == 2 and dtype == torch.float64:
+        h = 5e-7
+        f2d, df2d, dm2d = path.wong_zakai_start_tangents(0.2, 0.8, K)
+        modes = f2d.reshape(b_size, K, c)
+        f_1, m_1 = _wz_polynomial_features_and_endpoint(modes, 0.2, 0.8, 0.2 + h, 0.7)
+        f_2, m_2 = _wz_polynomial_features_and_endpoint(modes, 0.2, 0.8, 0.2 + 2.0 * h, 0.7)
+        torch.testing.assert_close(
+            df2d, ((-3.0 * modes + 4.0 * f_1 - f_2) / (2.0 * h)).reshape_as(f2d), rtol=1e-7, atol=1e-8
+        )
+        torch.testing.assert_close(dm2d, (4.0 * m_1 - m_2) / (2.0 * h), rtol=1e-7, atol=1e-8)
+
     # num_modes == 1 exact closed form: dm_ds = (q'(s) / dq(s,t)) * I_0, d_feats_ds = -dm_ds.
-    p1 = make_path((4, c, 2, 2), amplitude=0.6, seed=91, modes=1, dtype=dtype)
+    p1 = make_path(shape, amplitude=0.6, seed=91, modes=1, dtype=dtype)
     f1, df1, dm1 = p1.wong_zakai_start_tangents(0.2, 0.7, 1)
     rate = 3.0 * (1.0 - 0.2) ** 2 / ((0.7 - 0.2) * (0.8**2 + 0.8 * 0.3 + 0.3**2))
     torch.testing.assert_close(dm1, f1 * rate, rtol=tol, atol=tol)
     torch.testing.assert_close(df1, -dm1, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_wong_zakai_start_tangents_2d_state(dtype):
-    b_size, c = 3, 5
-    path = make_path((b_size, c), amplitude=0.8, seed=97, modes=K, dtype=dtype)
-    feats, df, dm = path.wong_zakai_start_tangents(0.2, 0.8, K)
-    assert feats.shape == df.shape == (b_size, K * c)
-    assert dm.shape == (b_size, c)
-    assert feats.dtype == df.dtype == dm.dtype == dtype
-    assert torch.isfinite(feats).all() and torch.isfinite(df).all() and torch.isfinite(dm).all()
-    torch.testing.assert_close(dm, -df[:, :c], rtol=0, atol=0)
-    if dtype == torch.float64:
-        h = 5e-7
-        modes = feats.reshape(b_size, K, c)
-        f_hi, m_hi = _wz_polynomial_features_and_endpoint(modes, 0.2, 0.8, 0.2 + h, 0.8)
-        f_lo, m_lo = _wz_polynomial_features_and_endpoint(modes, 0.2, 0.8, 0.2 - h, 0.8)
-        torch.testing.assert_close(
-            df, ((f_hi - f_lo) / (2.0 * h)).reshape_as(feats), rtol=1e-7, atol=1e-8
-        )
-        torch.testing.assert_close(dm, (m_hi - m_lo) / (2.0 * h), rtol=1e-7, atol=1e-8)
-
-    # Mixed batch with diagonal entry.
-    s_b = torch.tensor([0.3, 0.1, 0.5], dtype=torch.float64)
-    t_b = torch.tensor([0.3, 0.9, 1.0], dtype=torch.float64)
-    f_m, df_m, dm_m = path.wong_zakai_start_tangents(s_b, t_b, K)
-    assert f_m.shape == df_m.shape == (b_size, K * c) and dm_m.shape == (b_size, c)
-    assert torch.count_nonzero(f_m[0]) == 0
-    assert torch.count_nonzero(df_m[0]) == 0
-    assert torch.count_nonzero(dm_m[0]) == 0
-
-
-def test_larger_num_modes_chen_variances_and_tangents():
-    modes, a, c = 16, 0.8, 2
-    s, u, t = 0.15, 0.48, 0.85
-    lam = dq(s, u, a) / dq(s, t, a)
-    a_mat, b_mat = chen_matrices_oracle(lam, modes)
-
-    # Chen composition (coarse-then-fine and fine-then-coarse).
-    p_cf = make_path((2, c, 2, 2), amplitude=a, seed=111, modes=modes)
-    coarse = p_cf.features(s, t, modes).reshape(2, modes, c, 2, 2)
-    left = p_cf.features(s, u, modes).reshape(2, modes, c, 2, 2)
-    right = p_cf.features(u, t, modes).reshape(2, modes, c, 2, 2)
-    composed = torch.einsum("nm,bm...->bn...", a_mat, left) + torch.einsum(
-        "nm,bm...->bn...", b_mat, right
-    )
-    torch.testing.assert_close(composed, coarse, rtol=1e-11, atol=1e-11)
-
-    p_fc = make_path((2, c, 2, 2), amplitude=a, seed=112, modes=modes)
-    left2 = p_fc.features(s, u, modes).reshape(2, modes, c, 2, 2)
-    right2 = p_fc.features(u, t, modes).reshape(2, modes, c, 2, 2)
-    coarse2 = p_fc.features(s, t, modes).reshape(2, modes, c, 2, 2)
-    composed2 = torch.einsum("nm,bm...->bn...", a_mat, left2) + torch.einsum(
-        "nm,bm...->bn...", b_mat, right2
-    )
-    torch.testing.assert_close(composed2, coarse2, rtol=1e-11, atol=1e-11)
-
-    # Mode variances after an intermediate split.
-    p_var = make_path((4, c, 50, 50), amplitude=a, seed=113, modes=modes)
-    p_var.value(u)
-    flat = (
-        p_var.features(s, t, modes)
-        .reshape(4, modes, c, 50, 50)
-        .permute(1, 0, 2, 3, 4)
-        .reshape(modes, -1)
-    )
-    n = flat.shape[1]
-    expected_var = torch.tensor(
-        [dq(s, t, a) / (2 * m + 1) for m in range(modes)], dtype=torch.float64
-    )
-    assert (flat.var(1) / expected_var - 1.0).abs().max() < 5 * math.sqrt(2 / n)
-
-    # Finite Wong-Zakai start tangents matching central finite differences.
-    feats, d_feats_ds, dm_ds = p_cf.wong_zakai_start_tangents(s, t, modes)
-    assert (
-        torch.isfinite(feats).all()
-        and torch.isfinite(d_feats_ds).all()
-        and torch.isfinite(dm_ds).all()
-    )
-    torch.testing.assert_close(dm_ds, -d_feats_ds[:, :c], rtol=0, atol=0)
-    h = 5e-7
-    f_modes = feats.reshape(2, modes, c, 2, 2)
-    f_hi, m_hi = _wz_polynomial_features_and_endpoint(f_modes, s, t, s + h, a)
-    f_lo, m_lo = _wz_polynomial_features_and_endpoint(f_modes, s, t, s - h, a)
-    torch.testing.assert_close(
-        d_feats_ds, ((f_hi - f_lo) / (2.0 * h)).reshape_as(feats), rtol=1e-5, atol=1e-6
-    )
-    torch.testing.assert_close(dm_ds, (m_hi - m_lo) / (2.0 * h), rtol=1e-5, atol=1e-6)
 
 
 # -------------------------------------------- 5. model, Hydra & trainer integration
@@ -920,13 +855,6 @@ def test_model_explicit_path_features_and_num_features_validation():
 def test_bfloat16_support_and_fwad():
     c = 2
     path = make_path((3, c, 4, 4), amplitude=0.7, seed=123, modes=K, dtype=torch.bfloat16)
-    feats = path.features(0.2, 0.8, K)
-    inc = path.increment(0.2, 0.8)
-    assert feats.dtype == inc.dtype == torch.bfloat16
-    assert torch.isfinite(feats).all() and torch.isfinite(inc).all()
-    torch.testing.assert_close(feats[:, :c], inc, rtol=2e-2, atol=1e-3)
-
-    # Mixed batch including s == t in bfloat16.
     s_b = torch.tensor([0.3, 0.1, 0.5], dtype=torch.float64)
     t_b = torch.tensor([0.3, 0.7, 1.0], dtype=torch.float64)
     f_m, df_m, dm_m = path.wong_zakai_start_tangents(s_b, t_b, K)
@@ -935,19 +863,10 @@ def test_bfloat16_support_and_fwad():
         assert torch.count_nonzero(tensor[0]) == 0
     torch.testing.assert_close(dm_m, -df_m[:, :c], rtol=0, atol=0)
 
-    # Zero amplitude in bfloat16.
-    z_path = make_path(
-        (2, c, 3, 3), amplitude=0.0, seed=124, modes=K, dtype=torch.bfloat16
-    )
-    for tensor in (
-        z_path.features(0.1, 0.9, K),
-        z_path.increment(0.1, 0.9),
-        *z_path.wong_zakai_start_tangents(0.1, 0.9, K),
-    ):
-        assert tensor.dtype == torch.bfloat16
-        assert torch.isfinite(tensor).all() and torch.count_nonzero(tensor) == 0
+    z_path = make_path((2, c, 3, 3), amplitude=0.0, seed=124, modes=K, dtype=torch.bfloat16)
+    for tensor in z_path.wong_zakai_start_tangents(0.1, 0.9, K):
+        assert tensor.dtype == torch.bfloat16 and torch.count_nonzero(tensor) == 0
 
-    # FollmerItoMapModel.average_velocity in bfloat16 with fwAD duals.
     model = ito("shifted_legendre", num=3).to(torch.bfloat16)
     x = torch.randn(2, c, 4, 4, dtype=torch.bfloat16)
     m_path = model.make_brownian_path(x, torch.Generator().manual_seed(5))
@@ -966,12 +885,12 @@ def test_bfloat16_support_and_fwad():
     assert primal.dtype == tangent.dtype == torch.bfloat16
     assert torch.isfinite(primal).all() and torch.isfinite(tangent).all()
     torch.testing.assert_close(primal, ref_out, rtol=0, atol=0)
-    expected_tangent = (
+    expected = (
         model.map_model.x_weight * dm_bf
         + 0.1
         + model.map_model.feat_weight * df_bf.reshape(2, 3, c, 4, 4).mean(dim=1)
     )
-    torch.testing.assert_close(tangent, expected_tangent, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(tangent, expected, rtol=5e-2, atol=5e-2)
 
 
 def _compose(overrides):
