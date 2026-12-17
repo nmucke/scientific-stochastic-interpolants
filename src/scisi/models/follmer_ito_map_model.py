@@ -5,10 +5,11 @@ import torch
 from scisi.models.base_map_model import BaseMapModel, batch_time
 from scisi.sampling.brownian_path import (
     KarhunenLoeveBrownianPath,
+    ShiftedLegendreBrownianPath,
     WeightedBrownianPath,
 )
 
-BROWNIAN_FEATURES = ("local", "karhunen_loeve")
+BROWNIAN_FEATURES = ("local", "karhunen_loeve", "shifted_legendre")
 
 
 class FollmerItoMapModel(BaseMapModel):
@@ -19,9 +20,11 @@ class FollmerItoMapModel(BaseMapModel):
     drift's Brownian dependence; the explicit martingale increment is exact.
 
     ``brownian_features`` selects the path representation fed to the network:
-    ``"local"`` (increments over equal subdivisions of [s,t]) or
+    ``"local"`` (increments over equal subdivisions of [s,t]),
     ``"karhunen_loeve"`` (the first ``num_path_features`` global KL
-    coefficients of W on [0,1], the same for every interval of a path).
+    coefficients of W on [0,1], the same for every interval of a path), or
+    ``"shifted_legendre"`` (the first ``num_path_features`` shifted Legendre
+    stochastic integrals on [s,t] in the variance clock).
     """
 
     def __init__(
@@ -33,7 +36,11 @@ class FollmerItoMapModel(BaseMapModel):
         brownian_features="local",
     ):
         super().__init__(interpolation, map_model, mask_path)
-        if not isinstance(num_path_features, int) or num_path_features < 1:
+        if (
+            isinstance(num_path_features, bool)
+            or not isinstance(num_path_features, int)
+            or num_path_features < 1
+        ):
             raise ValueError("num_path_features must be a positive integer.")
         if brownian_features not in BROWNIAN_FEATURES:
             raise ValueError(f"brownian_features must be one of {BROWNIAN_FEATURES}.")
@@ -61,6 +68,13 @@ class FollmerItoMapModel(BaseMapModel):
                 generator=generator,
                 num_modes=self.num_path_features,
             )
+        if self.brownian_features == "shifted_legendre":
+            return ShiftedLegendreBrownianPath.sample_like(
+                x,
+                self.gamma_multiplier,
+                generator=generator,
+                num_modes=self.num_path_features,
+            )
         return WeightedBrownianPath.sample_like(
             x, self.gamma_multiplier, generator=generator
         )
@@ -74,11 +88,27 @@ class FollmerItoMapModel(BaseMapModel):
         field_cond=None,
         pars_cond=None,
         brownian_path=None,
+        path_features=None,
     ):
         s, t = batch_time(s, x), batch_time(t, x)
         if torch.any(t < s):
             raise ValueError("An Itô map requires s <= t.")
-        if brownian_path is None:
+        if path_features is not None:
+            if brownian_path is not None:
+                raise ValueError(
+                    "Pass either brownian_path or path_features, not both."
+                )
+            expected_shape = (
+                x.shape[0],
+                self.num_path_features * x.shape[1],
+                *x.shape[2:],
+            )
+            if path_features.shape != expected_shape:
+                raise ValueError(
+                    f"path_features must have shape {expected_shape}, got {tuple(path_features.shape)}."
+                )
+            features = path_features
+        elif brownian_path is None:
             if torch.any(t != s):
                 raise ValueError(
                     "Off-diagonal Itô maps require a shared brownian_path."

@@ -16,4 +16,4 @@ model:
     backbone: ${backbone}
     path_channels: ${oc.select:path_channels,4}  # must equal num_path_features x state channels
   num_path_features: 4
-  brownian_features: local  # or karhunen_loeve (global KL coefficients of W)
+  brownian_features: local  # or karhunen_loeve, shifted_legendre

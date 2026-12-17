@@ -8,22 +8,35 @@ EMA copy of the student providing the targets:
   EMA maps over [s, u] and [u, t] (semigroup property).
 * ``lagrangian_self_distillation``: the time derivative of the map's drift
   displacement matches the EMA drift at the mapped state.
+* ``wong_zakai``: Eulerian start-time derivative of the map along the smooth
+  Wong–Zakai random ODE (exact for deterministic maps and shifted-Legendre
+  stochastic Itô maps).
+* ``wong_zakai_imf``: Improved MeanFlow (iMF) variant of ``wong_zakai`` with a
+  stop-gradient on the JVP term.
 """
 
+from contextlib import contextmanager
 import copy
 import logging
 
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from scisi.models.base_map_model import spatial_time
 from scisi.training.trainer import Trainer
 
 logger = logging.getLogger(__name__)
 
 
-def _expand(time):
-    """[B, 1] -> [B, 1, 1, 1] to broadcast over fields."""
-    return time.reshape(-1, 1, 1, 1)
+@contextmanager
+def _eval_mode(model):
+    """Temporarily disable training-only layers (e.g. dropout) during JVPs."""
+    was_training = model.training
+    model.eval()
+    try:
+        yield
+    finally:
+        model.train(was_training)
 
 
 def progressive_self_distillation_loss(
@@ -36,11 +49,11 @@ def progressive_self_distillation_loss(
     """
     with torch.no_grad():
         g1 = ema_model.average_velocity(x, s, u, brownian_path=path, **conditions)
-        mid = x + _expand(u - s) * g1
+        mid = x + spatial_time(u - s, x) * g1
         if path is not None:
             mid = mid + path.increment(s, u)
         g2 = ema_model.average_velocity(mid, u, t, brownian_path=path, **conditions)
-        fraction = _expand((u - s) / (t - s))
+        fraction = spatial_time((u - s) / (t - s), x)
         target = fraction * g1 + (1 - fraction) * g2
     prediction = model.average_velocity(x, s, t, brownian_path=path, **conditions)
     return loss_fn(prediction, target)
@@ -60,26 +73,25 @@ def lagrangian_self_distillation_loss(
     The derivative is taken with the Brownian features held fixed: path queries
     detach their times, so the tangent only flows through the explicit time
     input. With Karhunen-Loeve features, which do not depend on (s, t), this is
-    the exact derivative. Local increment features move with t and are not
-    differentiable in t, so for them this is a frozen-feature approximation of
-    the Lagrangian condition. As for the diagonal loss, the target diagonal
-    drift receives zero path features. ``u`` is unused.
+    the exact derivative. Interval-dependent features (``local`` and
+    ``shifted_legendre``) depend on ``[s, t]`` and are held fixed in ``t``, so
+    for them this is a frozen-feature approximation of the Lagrangian condition
+    (use ``wong_zakai`` or ``wong_zakai_imf`` for exact ``shifted_legendre``
+    derivatives). As for the diagonal loss, the target diagonal drift receives
+    zero path features. ``u`` is unused.
 
     Dropout is disabled in this pass (as in Boffi et al.'s reference code):
     dropout noise in a differentiated forward makes the time derivative and
     its gradient noisy and, in bf16, unstable.
     """
-    was_training = model.training
-    model.eval()
-    try:
-        with fwAD.dual_level():
-            time = fwAD.make_dual(t, torch.ones_like(t))
-            velocity = model.average_velocity(
-                x, s, time, brownian_path=path, **conditions
-            )
-            displacement, prediction = fwAD.unpack_dual(_expand(time - s) * velocity)
-    finally:
-        model.train(was_training)
+    with _eval_mode(model), fwAD.dual_level():
+        time = fwAD.make_dual(t, torch.ones_like(t))
+        velocity = model.average_velocity(
+            x, s, time, brownian_path=path, **conditions
+        )
+        displacement, prediction = fwAD.unpack_dual(
+            spatial_time(time - s, x) * velocity
+        )
     with torch.no_grad():
         mapped = x + displacement
         if path is not None:
@@ -88,9 +100,81 @@ def lagrangian_self_distillation_loss(
     return loss_fn(prediction, target)
 
 
+def _wong_zakai_loss(
+    model, ema_model, loss_fn, x, s, u, t, path, conditions, *, stopgrad_jvp: bool
+):
+    """Eulerian start-time identity G_{s,t} - (t - s) D_s G_{s,t} = b_s(x).
+
+    Along the smooth Wong–Zakai random ODE dX/dr = b_r(X) + dM_r/dr, the
+    condition D_s Phi_{s,t} = 0 cancels the explicit martingale increment and
+    reduces to matching G - (t - s) D_s G against the EMA diagonal drift b_s,
+    where D_s G = d_s G + d_s I . grad_I G + (b_s + dM_s/ds) . grad_x G is
+    computed in one forward-mode JVP. ``u`` is unused.
+
+    When ``stopgrad_jvp=False`` (full-JVP Eulerian), parameter gradients flow
+    through both ``velocity`` and ``d_velocity``. When ``stopgrad_jvp=True``
+    (Improved MeanFlow / iMF), ``d_velocity`` is detached to avoid second-order
+    derivatives through the JVP while still computing primal and tangent in one
+    forward pass.
+
+    Dropout is disabled via ``_eval_mode`` for both ``ema_model`` and ``model``
+    so the target drift and differentiated JVP are deterministic and free of
+    dropout noise.
+    """
+    with torch.no_grad(), _eval_mode(ema_model):
+        b_s = ema_model.average_velocity(x, s, s, **conditions).to(dtype=x.dtype)
+        if path is not None:
+            if not hasattr(path, "wong_zakai_start_tangents"):
+                raise ValueError(
+                    "Wong-Zakai loss requires shifted_legendre Brownian features."
+                )
+            features, d_features_ds, dm_ds = path.wong_zakai_start_tangents(
+                s, t, model.num_path_features
+            )
+            v_s = b_s + dm_ds
+        else:
+            v_s = b_s
+    with _eval_mode(model), fwAD.dual_level():
+        s_dual = fwAD.make_dual(s, torch.ones_like(s))
+        x_dual = fwAD.make_dual(x, v_s)
+        if path is not None:
+            out = model.average_velocity(
+                x_dual,
+                s_dual,
+                t,
+                path_features=fwAD.make_dual(features, d_features_ds),
+                **conditions,
+            )
+        else:
+            out = model.average_velocity(x_dual, s_dual, t, **conditions)
+        velocity, d_velocity = fwAD.unpack_dual(out)
+    if d_velocity is None:
+        d_velocity = torch.zeros_like(velocity)
+    if stopgrad_jvp:
+        d_velocity = d_velocity.detach()
+    prediction = velocity - spatial_time(t - s, x) * d_velocity
+    return loss_fn(prediction, b_s)
+
+
+def wong_zakai_loss(model, ema_model, loss_fn, x, s, u, t, path, conditions):
+    """Wong–Zakai Eulerian self-distillation loss."""
+    return _wong_zakai_loss(
+        model, ema_model, loss_fn, x, s, u, t, path, conditions, stopgrad_jvp=False
+    )
+
+
+def wong_zakai_imf_loss(model, ema_model, loss_fn, x, s, u, t, path, conditions):
+    """Improved MeanFlow (iMF) Wong–Zakai loss with stop-gradient on the JVP."""
+    return _wong_zakai_loss(
+        model, ema_model, loss_fn, x, s, u, t, path, conditions, stopgrad_jvp=True
+    )
+
+
 OFF_DIAGONAL_LOSSES = {
     "progressive_self_distillation": progressive_self_distillation_loss,
     "lagrangian_self_distillation": lagrangian_self_distillation_loss,
+    "wong_zakai": wong_zakai_loss,
+    "wong_zakai_imf": wong_zakai_imf_loss,
 }
 
 
@@ -114,11 +198,25 @@ class MapTrainer(Trainer):
         ema_decay=0.99,
         **kwargs,
     ):
-        # Interpolant targets do not implement masked dynamics.
+        # Validate config before Trainer.__init__ creates checkpoint_dir.
         model = kwargs.get("model", args[1] if len(args) > 1 else None)
         mask = getattr(model, "mask", None)
         if mask is not None and not torch.all(torch.as_tensor(mask) == 1):
             raise ValueError("MapTrainer requires an identically-one mask")
+        if off_diagonal not in OFF_DIAGONAL_LOSSES:
+            raise ValueError(
+                f"Unknown off_diagonal loss {off_diagonal!r}; "
+                f"choose from {sorted(OFF_DIAGONAL_LOSSES)}"
+            )
+        brownian_features = getattr(model, "brownian_features", None)
+        if (
+            off_diagonal in ("wong_zakai", "wong_zakai_imf")
+            and brownian_features not in (None, "shifted_legendre")
+        ):
+            raise ValueError(
+                "Wong-Zakai off-diagonal loss requires "
+                "model.brownian_features='shifted_legendre' for stochastic Itô maps."
+            )
         super().__init__(*args, **kwargs)
         self.off_diagonal_weight = float(off_diagonal_weight)
         self.diagonal_epochs = int(diagonal_epochs)
@@ -127,20 +225,18 @@ class MapTrainer(Trainer):
         self.ema_decay = float(ema_decay)
         self.ema_model = copy.deepcopy(self.model).eval().requires_grad_(False)
         self.validating = False
-        if off_diagonal not in OFF_DIAGONAL_LOSSES:
-            raise ValueError(
-                f"Unknown off_diagonal loss {off_diagonal!r}; "
-                f"choose from {sorted(OFF_DIAGONAL_LOSSES)}"
-            )
         self.off_diagonal_loss = OFF_DIAGONAL_LOSSES[off_diagonal]
         if (
             off_diagonal == "lagrangian_self_distillation"
-            and getattr(self.model, "brownian_features", None) == "local"
+            and brownian_features not in (None, "karhunen_loeve")
         ):
             logger.warning(
-                "Lagrangian self-distillation with local Brownian features holds "
-                "the features fixed in t, an approximation; Karhunen-Loeve "
-                "features make the time derivative exact."
+                "Lagrangian self-distillation with %r Brownian features holds "
+                "the [s, t]-dependent features fixed in t, an approximation; "
+                "use Karhunen-Loeve ('karhunen_loeve') for exact Lagrangian "
+                "derivatives, or 'wong_zakai' / 'wong_zakai_imf' for "
+                "'shifted_legendre'.",
+                brownian_features,
             )
 
     def _intervals(self, batch_size):
