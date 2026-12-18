@@ -7,10 +7,19 @@ exact joint laws at any finite set of queried times, without an SDE grid.
 """
 
 from bisect import bisect_left
+from functools import lru_cache
 import math
-from typing import Optional
+from typing import Optional, Union
 
+from numpy.polynomial.legendre import leggauss
 import torch
+
+
+def _validate_positive_int(value, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive integer")
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
 
 
 class _WeightedPathBase:
@@ -79,11 +88,17 @@ class _WeightedPathBase:
             raise ValueError("time must lie in [0, 1] and be finite")
         return times.tolist()
 
-    def variance(self, s, t) -> torch.Tensor:
-        """Return exact increment variances, with shape [batch, 1]."""
+    def _interval_times(
+        self, s, t, label: str = "increment"
+    ) -> tuple[list[float], list[float]]:
         starts, ends = self._batch_times(s), self._batch_times(t)
         if any(end < start for start, end in zip(starts, ends)):
-            raise ValueError("increment end must not precede its start")
+            raise ValueError(f"{label} end must not precede its start")
+        return starts, ends
+
+    def variance(self, s, t) -> torch.Tensor:
+        """Return exact increment variances, with shape [batch, 1]."""
+        starts, ends = self._interval_times(s, t, "increment")
         values = [self._variance_between(a, b) for a, b in zip(starts, ends)]
         return torch.tensor(values, device=self.device, dtype=self.dtype)[:, None]
 
@@ -97,25 +112,20 @@ class _WeightedPathBase:
 
     def increment(self, s, t) -> torch.Tensor:
         """Return M_t - M_s from the shared realization; zero for s=t."""
-        starts, ends = self._batch_times(s), self._batch_times(t)
-        if any(end < start for start, end in zip(starts, ends)):
-            raise ValueError("increment end must not precede its start")
+        starts, ends = self._interval_times(s, t, "increment")
         # Passing double tensors avoids rounding Python-float lists to float32.
-        starts = torch.tensor(starts, dtype=torch.float64)
-        ends = torch.tensor(ends, dtype=torch.float64)
-        return self.value(ends) - self.value(starts)
+        starts_t = torch.tensor(starts, dtype=torch.float64)
+        ends_t = torch.tensor(ends, dtype=torch.float64)
+        return self.value(ends_t) - self.value(starts_t)
 
     def _feature_interval(self, s, t, num_features):
         """Validate the feature count and interval; return double [B] times."""
-        if isinstance(num_features, bool) or not isinstance(num_features, int):
-            raise TypeError("num_features must be a positive integer")
-        if num_features < 1:
-            raise ValueError("num_features must be a positive integer")
-        starts = torch.tensor(self._batch_times(s), dtype=torch.float64)
-        ends = torch.tensor(self._batch_times(t), dtype=torch.float64)
-        if (ends < starts).any():
-            raise ValueError("feature interval end must not precede its start")
-        return starts, ends
+        _validate_positive_int(num_features, "num_features")
+        starts, ends = self._interval_times(s, t, "feature interval")
+        return (
+            torch.tensor(starts, dtype=torch.float64),
+            torch.tensor(ends, dtype=torch.float64),
+        )
 
 
 class WeightedBrownianPath(_WeightedPathBase):
@@ -242,10 +252,7 @@ class KarhunenLoeveBrownianPath(_WeightedPathBase):
         num_modes: int = 4,
     ) -> None:
         super().__init__(x, gamma_multiplier, generator)
-        if isinstance(num_modes, bool) or not isinstance(num_modes, int):
-            raise TypeError("num_modes must be a positive integer")
-        if num_modes < 1:
-            raise ValueError("num_modes must be a positive integer")
+        _validate_positive_int(num_modes, "num_modes")
         self.num_modes = num_modes
         self._xi = self._randn((x.shape[0], num_modes, *x.shape[1:]))
         zero = torch.zeros_like(x, requires_grad=False)
@@ -368,3 +375,304 @@ class KarhunenLoeveBrownianPath(_WeightedPathBase):
         if num_features != self.num_modes:
             raise ValueError("num_features must equal the number of KL modes")
         return self._xi.reshape(self.shape[0], -1, *self.shape[2:]).clone()
+
+
+def _shifted_legendre(z: torch.Tensor, num_modes: int) -> torch.Tensor:
+    """Evaluate shifted Legendre polynomials P~_0..P~_{N-1} on [0, 1] in float64."""
+    z = torch.as_tensor(z, dtype=torch.float64)
+    x = 2.0 * z - 1.0
+    polys = [torch.ones_like(x)]
+    if num_modes > 1:
+        polys.append(x)
+    for n in range(1, num_modes - 1):
+        polys.append(((2 * n + 1) * x * polys[-1] - n * polys[-2]) / (n + 1))
+    return torch.stack(polys, dim=0)
+
+
+@lru_cache(maxsize=32)
+def _gauss_legendre_unit(
+    num_modes: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    nodes, weights = leggauss(num_modes)
+    x = torch.tensor(0.5 * (nodes + 1.0), dtype=torch.float64)
+    w = torch.tensor(0.5 * weights, dtype=torch.float64)
+    p_x = _shifted_legendre(x, num_modes)
+    n = torch.arange(num_modes, dtype=torch.float64)
+    quad = (p_x * w).T * (2.0 * n + 1.0)  # [Q, N]
+    signs = (-1.0) ** (n[:, None] + n[None, :])
+    return x, quad, signs
+
+
+def _legendre_chen_matrices(
+    lam: Union[float, torch.Tensor], num_modes: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return lower-triangular Chen matrices A(lam), B(lam) in float64.
+
+    Accepts a scalar float (returning ``[N, N]``) or a 1D tensor of shape
+    ``[M]`` (returning ``[M, N, N]``). Follows Theorem B.3 of arXiv:2610.29605:
+    ``A_{n,m}(lam) = (2m + 1) int_0^1 P~_m(x) P~_n(lam * x) dx`` (exact via
+    N-point Gauss-Legendre quadrature) and ``B_{n,m}(lam) = (-1)^{n+m} A_{n,m}(1 - lam)``.
+    """
+    lam_t = torch.as_tensor(lam, dtype=torch.float64)
+    if lam_t.ndim > 1:
+        raise ValueError("lam must be a scalar or 1D tensor")
+    scalar = lam_t.ndim == 0
+    lam_1d = lam_t.reshape(-1)
+    x, quad, signs = _gauss_legendre_unit(num_modes)
+    p_lam = _shifted_legendre(lam_1d[:, None] * x[None, :], num_modes)  # [N, M, Q]
+    a = torch.tril(p_lam.permute(1, 0, 2) @ quad)
+    p_comp = _shifted_legendre((1.0 - lam_1d)[:, None] * x[None, :], num_modes)
+    a_comp = torch.tril(p_comp.permute(1, 0, 2) @ quad)
+    b = signs * a_comp
+    if scalar:
+        return a[0], b[0]
+    return a, b
+
+
+@lru_cache(maxsize=32)
+def _legendre_start_derivative_matrix(num_modes: int) -> torch.Tensor:
+    """Return upper-triangular Wong-Zakai start-time derivative matrix D in float64."""
+    idx = torch.arange(num_modes)
+    n = idx[:, None]
+    m = idx[None, :]
+    signs = torch.where(((n + m) % 2) == 0, 1.0, -1.0).to(torch.float64)
+    upper = -(2.0 * m.to(torch.float64) + 1.0) * signs
+    d = torch.triu(upper, diagonal=1)
+    d.diagonal().copy_(-(idx.to(torch.float64) + 1.0))
+    return d
+
+
+class ShiftedLegendreBrownianPath(_WeightedPathBase):
+    """Shifted Legendre stochastic-integral driver in the variance clock ``q(t)``.
+
+    Each elementary cached interval ``[u, v]`` stores the first ``num_modes``
+    shifted Legendre stochastic integrals ``I_{u,v}^{(n)}`` of ``M_t = W~_{q(t)}``
+    with independent Gaussian marginals ``N(0, (q(v) - q(u)) / (2n + 1))``.
+    Splitting an interval uses exact Hoffman-Ribak conditioning against the
+    lower-triangular Chen composition matrices; querying ``features(s, t, N)``
+    folds elementary intervals via Chen composition so mode 0 equals ``M_t - M_s``.
+
+    Caching, forking and seeding semantics match ``WeightedBrownianPath``.
+    """
+
+    def __init__(
+        self,
+        x: torch.Tensor,
+        gamma_multiplier: float = 1.0,
+        generator: Optional[torch.Generator] = None,
+        num_modes: int = 4,
+    ) -> None:
+        super().__init__(x, gamma_multiplier, generator)
+        _validate_positive_int(num_modes, "num_modes")
+        self.num_modes = num_modes
+        modes = torch.arange(num_modes, dtype=torch.float64)
+        mode_std = (self.gamma_multiplier / torch.sqrt(3.0 * (2.0 * modes + 1.0))).to(
+            device=self.device, dtype=self.dtype
+        )
+        scale = mode_std.reshape(1, num_modes, *([1] * (len(self.shape) - 1)))
+        initial = self._randn((x.shape[0], num_modes, *x.shape[1:])) * scale
+        self._times = [[0.0, 1.0] for _ in range(x.shape[0])]
+        self._coeffs = [[initial[b]] for b in range(x.shape[0])]
+
+    @classmethod
+    def sample_like(
+        cls,
+        x: torch.Tensor,
+        gamma_multiplier: float = 1.0,
+        generator: Optional[torch.Generator] = None,
+        num_modes: int = 4,
+    ) -> "ShiftedLegendreBrownianPath":
+        """Sample a driver with the batch, state shape, device and dtype of x."""
+        return cls(
+            x,
+            gamma_multiplier=gamma_multiplier,
+            generator=generator,
+            num_modes=num_modes,
+        )
+
+    def _copy_cache(self, child) -> None:
+        child.num_modes = self.num_modes
+        child._times = [times.copy() for times in self._times]
+        child._coeffs = [coeffs.copy() for coeffs in self._coeffs]
+
+    def _ensure_times(self, query: list[Optional[float]]) -> list[Optional[int]]:
+        indices: list[Optional[int]] = [None] * self.shape[0]
+        missing = []
+        for batch, time in enumerate(query):
+            if time is None:
+                continue
+            times = self._times[batch]
+            coeffs = self._coeffs[batch]
+            index = bisect_left(times, time)
+            if index < len(times) and times[index] == time:
+                indices[batch] = index
+                continue
+            left, right = times[index - 1], times[index]
+            parent = coeffs[index - 1]
+            v_left = self._variance_between(left, time)
+            v_right = self._variance_between(time, right)
+            if v_left == 0.0 or v_right == 0.0:
+                left_c = parent if v_left > 0.0 else torch.zeros_like(parent)
+                right_c = parent if v_right > 0.0 else torch.zeros_like(parent)
+                times.insert(index, time)
+                coeffs[index - 1] = left_c
+                coeffs.insert(index, right_c)
+                indices[batch] = index
+                continue
+            missing.append((batch, time, index, parent, v_left, v_right))
+
+        if missing:
+            m = len(missing)
+            v_left = torch.tensor([item[4] for item in missing], dtype=torch.float64)
+            v_right = torch.tensor([item[5] for item in missing], dtype=torch.float64)
+            v_total = v_left + v_right
+            lam = v_left / v_total
+            a, b_mat = _legendre_chen_matrices(lam, self.num_modes)
+            mode_weights = 2.0 * torch.arange(self.num_modes, dtype=torch.float64) + 1.0
+            ratio = mode_weights[None, :] / mode_weights[:, None]
+            k_left = lam[:, None, None] * ratio * a.transpose(-1, -2)
+            k_right = (1.0 - lam)[:, None, None] * ratio * b_mat.transpose(-1, -2)
+            a_t, b_t, k_left_t, k_right_t = torch.stack(
+                (a, b_mat, k_left, k_right), dim=0
+            ).to(device=self.device, dtype=self.dtype)
+            stds = torch.sqrt(
+                torch.stack((v_left, v_right), dim=1)[:, :, None] / mode_weights
+            ).to(device=self.device, dtype=self.dtype)
+            stds = stds.reshape(m, 2, self.num_modes, *([1] * (len(self.shape) - 1)))
+            priors = self._randn((m, 2, self.num_modes, *self.shape[1:])) * stds
+            prior_left, prior_right = priors[:, 0], priors[:, 1]
+            parents = torch.stack([item[3] for item in missing], dim=0)
+            residual = parents - (
+                torch.einsum("bnm,bm...->bn...", a_t, prior_left)
+                + torch.einsum("bnm,bm...->bn...", b_t, prior_right)
+            )
+            left_cs = prior_left + torch.einsum("bnm,bm...->bn...", k_left_t, residual)
+            right_cs = prior_right + torch.einsum(
+                "bnm,bm...->bn...", k_right_t, residual
+            )
+            for left_c, right_c, (batch, time, index, *_) in zip(
+                left_cs, right_cs, missing
+            ):
+                self._times[batch].insert(index, time)
+                self._coeffs[batch][index - 1] = left_c
+                self._coeffs[batch].insert(index, right_c)
+                indices[batch] = index
+
+        return indices
+
+    def value(self, t) -> torch.Tensor:
+        """Query M_t, preserving the exact Gaussian joint law with cached values."""
+        return self.increment(0.0, t)
+
+    def increment(self, s, t) -> torch.Tensor:
+        """Return M_t - M_s directly from elementary mode-0 increments; zero for s=t."""
+        starts, ends = self._interval_times(s, t, "increment")
+        # Inserting ends after starts cannot shift start_indices because s < t.
+        start_indices = self._ensure_times(
+            [a if a < b else None for a, b in zip(starts, ends)]
+        )
+        end_indices = self._ensure_times(
+            [b if a < b else None for a, b in zip(starts, ends)]
+        )
+        result = []
+        for batch, (s_idx, e_idx) in enumerate(zip(start_indices, end_indices)):
+            if s_idx is None or e_idx is None:
+                result.append(
+                    torch.zeros(self.shape[1:], device=self.device, dtype=self.dtype)
+                )
+            else:
+                result.append(
+                    torch.stack([c[0] for c in self._coeffs[batch][s_idx:e_idx]]).sum(
+                        dim=0
+                    )
+                )
+        return torch.stack(result)
+
+    def _features_on_interval(
+        self, starts: list[float], ends: list[float]
+    ) -> torch.Tensor:
+        # Inserting ends after starts cannot shift start_indices because s < t.
+        start_indices = self._ensure_times(
+            [a if a < b else None for a, b in zip(starts, ends)]
+        )
+        end_indices = self._ensure_times(
+            [b if a < b else None for a, b in zip(starts, ends)]
+        )
+        result = []
+        for batch, (s_idx, e_idx) in enumerate(zip(start_indices, end_indices)):
+            if s_idx is None or e_idx is None:
+                result.append(
+                    torch.zeros(
+                        (self.num_modes, *self.shape[1:]),
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                )
+                continue
+            times = self._times[batch]
+            coeffs = self._coeffs[batch]
+            acc = coeffs[s_idx]
+            v_acc = self._variance_between(times[s_idx], times[s_idx + 1])
+            for j in range(s_idx + 1, e_idx):
+                v_next = self._variance_between(times[j], times[j + 1])
+                v_total = v_acc + v_next
+                c_next = coeffs[j]
+                if v_total == 0.0:
+                    acc = torch.zeros_like(acc)
+                elif v_acc == 0.0:
+                    acc = c_next
+                elif v_next > 0.0:
+                    lam = v_acc / v_total
+                    a, b_mat = _legendre_chen_matrices(lam, self.num_modes)
+                    a_t, b_t = torch.stack((a, b_mat), dim=0).to(
+                        device=self.device, dtype=self.dtype
+                    )
+                    acc = torch.einsum("nm,m...->n...", a_t, acc) + torch.einsum(
+                        "nm,m...->n...", b_t, c_next
+                    )
+                v_acc = v_total
+            result.append(acc)
+        return torch.stack(result).reshape(self.shape[0], -1, *self.shape[2:])
+
+    def features(self, s, t, num_features: int) -> torch.Tensor:
+        """Return shifted Legendre stochastic integrals on [s, t] as spatial channels.
+
+        Output shape is [B, N*C, ...], feature-major (mode 0 over all C channels,
+        mode 1 over all C channels, ...), so ``features(s, t, N)[:, :C]`` equals
+        ``increment(s, t)``. ``num_features`` must equal ``num_modes``.
+        """
+        starts_t, ends_t = self._feature_interval(s, t, num_features)
+        if num_features != self.num_modes:
+            raise ValueError("num_features must equal the number of Legendre modes")
+        return self._features_on_interval(starts_t.tolist(), ends_t.tolist())
+
+    def wong_zakai_start_tangents(
+        self, s, t, num_features: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(feats, d_feats_ds, dm_ds)`` for the truncated Wong-Zakai path.
+
+        Here ``dm_ds = +dM_s/ds = -d_feats_ds[:, :C]`` is the start-time
+        derivative of the degree-N Wong-Zakai path on ``[s, t]``. Batch entries
+        with ``s == t`` return zero features and zero tangents.
+        """
+        starts, ends = self._feature_interval(s, t, num_features)
+        if num_features != self.num_modes:
+            raise ValueError("num_features must equal the number of Legendre modes")
+        feats = self._features_on_interval(starts.tolist(), ends.tolist())
+        a = 1.0 - starts
+        b = 1.0 - ends
+        denom = (ends - starts) * (a * a + a * b + b * b)
+        active = ends > starts
+        safe_denom = torch.where(active, denom, torch.ones_like(denom))
+        rate = torch.where(active, 3.0 * a * a / safe_denom, torch.zeros_like(denom))
+        d_mat = _legendre_start_derivative_matrix(num_features).to(
+            device=self.device, dtype=self.dtype
+        )
+        modes = feats.reshape(self.shape[0], num_features, *self.shape[1:])
+        d_modes = torch.einsum("nm,bm...->bn...", d_mat, modes)
+        rate_view = rate.to(device=self.device, dtype=self.dtype).reshape(
+            self.shape[0], *([1] * (len(self.shape) - 1))
+        )
+        d_feats_ds = d_modes.reshape_as(feats) * rate_view
+        dm_ds = -d_feats_ds[:, : self.shape[1]]
+        return feats, d_feats_ds, dm_ds
