@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 class StochasticNavierStokesDataset(torch.utils.data.Dataset):
     """Dataset for the stochastic Navier-Stokes data."""
 
+    horizon_steps: int = 1
+
     def __init__(
         self,
         paths: str,
@@ -25,6 +27,7 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         tajectories_ids: list[int] | str | None = None,
         preprocesser: Preprocesser | None = None,
         train_or_test: str = "train",
+        horizon_steps: int = 1,
     ) -> None:
         """
         Initialize the dataset.
@@ -36,7 +39,14 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
             tajectories_ids: List of trajectories ids to load. (a,b) to load trajectories from a to b.
             preprocesser: Preprocesser to use.
             train_or_test: Train or test.
+            horizon_steps: Number of future lead steps per window (1 for single-lead, >1 for Unified Horizon).
         """
+        if (
+            isinstance(horizon_steps, bool)
+            or not isinstance(horizon_steps, int)
+            or horizon_steps < 1
+        ):
+            raise ValueError("horizon_steps must be a positive integer.")
         self.data = load_stochastic_navier_stokes(paths, files)
         self.data = torch.from_numpy(self.data)
         self.data = torch.permute(
@@ -44,6 +54,7 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         )  # [num_trajectories, num_channels, height, width, num_steps]
         self.data = self.data.unsqueeze(1)
         self.len_field_history = len_field_history
+        self.horizon_steps = horizon_steps
         self.preprocesser = preprocesser
         self.train_or_test = train_or_test
 
@@ -70,30 +81,39 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         Prepare the data.
 
         Returns:
-            torch.Tensor: Data windows. [num_trajectories * (num_steps - len_field_history - 1), num_channels, height, width, len_field_history + 1]
+            torch.Tensor: Data windows.
+                [num_trajectories * (num_steps - len_field_history - horizon_steps),
+                 num_channels, height, width, len_field_history + horizon_steps]
         """
+        window_size = self.len_field_history + self.horizon_steps
+        steps_per_trajectory = self.num_steps - window_size
+        if steps_per_trajectory < 1:
+            raise ValueError(
+                f"Trajectories have {self.num_steps} steps, which is too short for "
+                f"len_field_history={self.len_field_history} and "
+                f"horizon_steps={self.horizon_steps}."
+            )
 
         logger.info(
             f"Preparing data windows for {self.num_trajectories} "
-            f"trajectories with {self.num_steps} steps and "
-            f"{self.len_field_history} history."
+            f"trajectories with {self.num_steps} steps, "
+            f"{self.len_field_history} history, and "
+            f"{self.horizon_steps} horizon_steps."
         )
 
         data = torch.zeros(
-            self.num_trajectories * (self.num_steps - self.len_field_history - 1),
+            self.num_trajectories * steps_per_trajectory,
             self.num_channels,
             self.height,
             self.width,
-            self.len_field_history + 1,
+            window_size,
         )
         for trajectory in range(self.num_trajectories):
-            for step in range(self.num_steps - self.len_field_history - 1):
+            for step in range(steps_per_trajectory):
                 window = self.data[
-                    trajectory, :, :, :, step : step + self.len_field_history + 1
+                    trajectory, :, :, :, step : step + window_size
                 ]
-                data[
-                    trajectory * (self.num_steps - self.len_field_history - 1) + step
-                ] = window
+                data[trajectory * steps_per_trajectory + step] = window
 
         return data
 
@@ -101,7 +121,8 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         """Get the length of the dataset."""
         if self.train_or_test == "train":
             return int(
-                self.num_trajectories * (self.num_steps - self.len_field_history - 1)
+                self.num_trajectories
+                * (self.num_steps - self.len_field_history - self.horizon_steps)
             )
         else:
             return int(self.num_trajectories)
@@ -112,27 +133,53 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
 
         Returns:
             dict: Sample.
-                'field_history': Field history. [B, C, H, W, L]
-                'base': Base. [B, C, H, W]
-                'target': Target. [B, C, H, W]
+                'field_history': Field history. [C, H, W, len_field_history]
+                'base': Base. [C, H, W]
+                'target': Target. [C, H, W] when horizon_steps == 1, or
+                    [C, H, W, horizon_steps] for Unified Horizon (horizon_steps > 1).
         """
+        horizon_steps = self.horizon_steps
+        if horizon_steps == 1:
+            field_history = sample[:, :, :, :-1]
+            base = sample[:, :, :, -2]
+            target = sample[:, :, :, -1]
 
-        field_history = sample[:, :, :, :-1]
-        base = sample[:, :, :, -2]
-        target = sample[:, :, :, -1]
+            sample = {
+                "base": base,
+                "target": target,
+                "field_history": field_history,
+            }
+            if self.preprocesser is not None:
+                sample = self.preprocesser.transform(**sample)
 
-        sample = {
-            "base": base,
-            "target": target,
-            "field_history": field_history,
-        }
+            return {
+                "field_history": sample["field_history"],
+                "base": sample["base"],
+                "target": sample["target"],
+            }
+
+        field_history = sample[:, :, :, :-horizon_steps]
+        base = field_history[:, :, :, -1]
+        target = sample[:, :, :, -horizon_steps:]
         if self.preprocesser is not None:
-            sample = self.preprocesser.transform(**sample)
+            transformed = self.preprocesser.transform(
+                base=base,
+                field_history=field_history,
+            )
+            target_transformed = self.preprocesser.transform(
+                target=target,
+                is_trajectory=True,
+            )
+            return {
+                "field_history": transformed["field_history"],
+                "base": transformed["base"],
+                "target": target_transformed["target"],
+            }
 
         return {
-            "field_history": sample["field_history"],
-            "base": sample["base"],
-            "target": sample["target"],
+            "field_history": field_history,
+            "base": base,
+            "target": target,
         }
 
     def __getitem__(self, idx: int) -> dict:

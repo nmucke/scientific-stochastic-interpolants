@@ -33,6 +33,7 @@ class BaseMapModel(nn.Module, ABC):
     """
 
     gaussian_base = False
+    horizon_steps = 1
 
     def __init__(
         self,
@@ -157,6 +158,12 @@ class BaseMapModel(nn.Module, ABC):
             raise ValueError("num_steps must be a positive integer.")
         if not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer.")
+        if return_field_history and self.horizon_steps > 1:
+            raise ValueError(
+                "return_field_history=True is not supported when horizon_steps > 1 "
+                "because sample() jumps directly to lead horizon_steps; use "
+                "sample_trajectory() for multi-lead rollouts."
+            )
         if field_history.ndim != 5 or field_history.shape[-1] < 1:
             raise ValueError("field_history must have shape [B,C,H,W,L] with L>=1.")
         n = max(
@@ -217,6 +224,11 @@ class BaseMapModel(nn.Module, ABC):
         Generated outputs are appended directly to history. This requires full
         next-state targets in the same normalized coordinates as the history.
         Reconstruct tendencies or change coordinates externally when necessary.
+
+        For Unified Horizon models (``horizon_steps > 1``), rollout advances in
+        ``horizon_steps``-lead macro-blocks on one shared Brownian path per
+        block, emitting knot states at ``1/L, ..., 1`` (each cell refined by
+        ``num_steps`` sub-steps) before re-anchoring history.
         """
         length = field_history.shape[-1]
         if num_physical_steps < length:
@@ -228,22 +240,76 @@ class BaseMapModel(nn.Module, ABC):
         )
         history = self._repeat_condition(field_history, n)
         trajectory = [history[..., i].cpu() for i in range(length)]
-        for i in range(num_physical_steps - length):
+        if self.horizon_steps == 1:
+            for i in range(num_physical_steps - length):
+                fc = (
+                    field_cond[..., i]
+                    if field_cond is not None and field_cond.ndim == 5
+                    else field_cond
+                )
+                pc = pars_cond[:, i : i + 1] if pars_cond is not None else None
+                state, history = self.sample(
+                    field_history=history,
+                    base=base if i == 0 else None,
+                    batch_size=n,
+                    num_steps=num_steps,
+                    field_cond=fc,
+                    pars_cond=pc,
+                    return_field_history=True,
+                    generator=generator,
+                )
+                trajectory.append(state)
+            return torch.stack(trajectory, -1)
+
+        if not isinstance(num_steps, int) or num_steps < 1:
+            raise ValueError("num_steps must be a positive integer.")
+        if not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer.")
+        if field_history.ndim != 5 or field_history.shape[-1] < 1:
+            raise ValueError("field_history must have shape [B,C,H,W,L] with L>=1.")
+        horizon = self.horizon_steps
+        future_steps = num_physical_steps - length
+        offset = 0
+        while offset < future_steps:
+            block_steps = min(horizon, future_steps - offset)
             fc = (
-                field_cond[..., i]
+                field_cond[..., offset]
                 if field_cond is not None and field_cond.ndim == 5
                 else field_cond
             )
-            pc = pars_cond[:, i : i + 1] if pars_cond is not None else None
-            state, history = self.sample(
-                field_history=history,
-                base=base if i == 0 else None,
-                batch_size=n,
-                num_steps=num_steps,
-                field_cond=fc,
-                pars_cond=pc,
-                return_field_history=True,
-                generator=generator,
-            )
-            trajectory.append(state)
+            pc = pars_cond[:, offset : offset + 1] if pars_cond is not None else None
+            hist_dev = history.to(self.device, self.dtype)
+            fc_dev = self._repeat_condition(fc, n)
+            if fc_dev is not None:
+                fc_dev = fc_dev.to(self.device, self.dtype)
+            pc_dev = self._repeat_condition(pc, n)
+            if pc_dev is not None:
+                pc_dev = pc_dev.to(self.device, self.dtype)
+            if offset == 0 and base is not None:
+                x = self._repeat_condition(base, n).to(self.device, self.dtype)
+            else:
+                x = hist_dev[..., -1]
+                if self.gaussian_base:
+                    x = torch.randn(
+                        x.shape, device=x.device, dtype=x.dtype, generator=generator
+                    )
+            if x.shape != hist_dev.shape[:-1]:
+                raise ValueError("base must match field_history's state shape.")
+            brownian_path = self.make_brownian_path(x, generator)
+            for lead in range(block_steps):
+                t_start = lead / horizon
+                t_end = (lead + 1) / horizon
+                if num_steps == 1:
+                    x = self.map(
+                        x, t_start, t_end, hist_dev, fc_dev, pc_dev, brownian_path
+                    )
+                else:
+                    times = torch.linspace(
+                        t_start, t_end, num_steps + 1, device=x.device, dtype=x.dtype
+                    )
+                    for s, t in zip(times[:-1], times[1:]):
+                        x = self.map(x, s, t, hist_dev, fc_dev, pc_dev, brownian_path)
+                trajectory.append(x.detach().cpu())
+            history = torch.stack(trajectory[-length:], -1)
+            offset += block_steps
         return torch.stack(trajectory, -1)

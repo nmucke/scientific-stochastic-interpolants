@@ -25,6 +25,12 @@ class FollmerItoMapModel(BaseMapModel):
     coefficients of W on [0,1], the same for every interval of a path), or
     ``"shifted_legendre"`` (the first ``num_path_features`` shifted Legendre
     stochastic integrals on [s,t] in the variance clock).
+
+    ``horizon_steps`` enables Unified Horizon when ``> 1``: normalized time
+    ``[0, 1]`` is partitioned into ``horizon_steps`` equal lead cells sharing
+    a single cumulative variance clock ``Q(t)`` and piecewise Föllmer bridge.
+    With ``horizon_steps=1`` (the default), behavior matches the single-lead
+    formulation identically.
     """
 
     def __init__(
@@ -34,6 +40,7 @@ class FollmerItoMapModel(BaseMapModel):
         num_path_features=4,
         mask_path=None,
         brownian_features="local",
+        horizon_steps=1,
     ):
         super().__init__(interpolation, map_model, mask_path)
         if (
@@ -42,9 +49,21 @@ class FollmerItoMapModel(BaseMapModel):
             or num_path_features < 1
         ):
             raise ValueError("num_path_features must be a positive integer.")
+        if (
+            isinstance(horizon_steps, bool)
+            or not isinstance(horizon_steps, int)
+            or horizon_steps < 1
+        ):
+            raise ValueError("horizon_steps must be a positive integer.")
         if brownian_features not in BROWNIAN_FEATURES:
             raise ValueError(f"brownian_features must be one of {BROWNIAN_FEATURES}.")
+        if horizon_steps > 1 and brownian_features == "karhunen_loeve":
+            raise ValueError(
+                "Unified Horizon (horizon_steps > 1) does not support "
+                "brownian_features='karhunen_loeve'; use 'shifted_legendre' or 'local'."
+            )
         self.brownian_features = brownian_features
+        self.horizon_steps = horizon_steps
         if not torch.allclose(
             interpolation.transform_noise(torch.ones(1), torch.tensor([0.25])),
             torch.tensor([0.5]),
@@ -74,9 +93,13 @@ class FollmerItoMapModel(BaseMapModel):
                 self.gamma_multiplier,
                 generator=generator,
                 num_modes=self.num_path_features,
+                num_leads=self.horizon_steps,
             )
         return WeightedBrownianPath.sample_like(
-            x, self.gamma_multiplier, generator=generator
+            x,
+            self.gamma_multiplier,
+            generator=generator,
+            num_leads=self.horizon_steps,
         )
 
     def average_velocity(
@@ -137,7 +160,43 @@ class FollmerItoMapModel(BaseMapModel):
         return brownian_path.increment(s, t)
 
     def training_pair(self, base, target, t, noise):
+        """Return an interpolant state and its diagonal drift regression target.
+
+        When ``horizon_steps == 1``, ``target`` has shape ``[B, C, ...]``.
+        When ``horizon_steps == L > 1`` (Unified Horizon), ``target`` is a
+        multi-lead future window of shape ``[B, C, ..., L]`` (time-last,
+        matching ``field_history``). Normalized time ``t`` in ``[0, 1]``
+        selects the lead cell ``l`` and local phase ``u = L*t - (l - 1)``,
+        scaling ``forward_diff`` by ``L``.
+        """
+        if self.horizon_steps == 1:
+            return (
+                self.interpolation(base=base, target=target, t=t, noise=noise),
+                self.interpolation.forward_diff(
+                    base=base, target=target, t=t, noise=noise
+                ),
+            )
+        horizon = self.horizon_steps
+        expected_shape = (*base.shape, horizon)
+        if target.shape != expected_shape:
+            raise ValueError(
+                f"Unified Horizon (horizon_steps={horizon}) expects target with shape "
+                f"{expected_shape}, got {tuple(target.shape)}."
+            )
+        targets = target.movedim(-1, 1)
+        t = batch_time(t, base)
+        scaled = horizon * t
+        cell = torch.floor(scaled).to(torch.long).clamp(0, horizon - 1)
+        u = (scaled - cell.to(t.dtype)).clamp(0.0, 1.0)
+        states = torch.cat([base.unsqueeze(1), targets], dim=1)
+        batch_idx = torch.arange(base.shape[0], device=base.device)
+        cell_idx = cell[:, 0]
+        y_prev = states[batch_idx, cell_idx]
+        y_next = states[batch_idx, cell_idx + 1]
         return (
-            self.interpolation(base=base, target=target, t=t, noise=noise),
-            self.interpolation.forward_diff(base=base, target=target, t=t, noise=noise),
+            self.interpolation(base=y_prev, target=y_next, t=u, noise=noise),
+            horizon
+            * self.interpolation.forward_diff(
+                base=y_prev, target=y_next, t=u, noise=noise
+            ),
         )
