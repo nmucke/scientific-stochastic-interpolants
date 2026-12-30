@@ -1,9 +1,13 @@
 """Coherent Gaussian drivers for conditional Itô maps.
 
-The repository's stochastic interpolants use diffusion ``a * (1 - t)``.
-Its integrated noise is a Brownian motion in the variance clock
-``q(t) = a**2 * (t - t**2 + t**3 / 3)``. Lazy Gaussian bridges give
-exact joint laws at any finite set of queried times, without an SDE grid.
+The repository's stochastic interpolants use diffusion ``a * (1 - u)`` per lead
+cell. On a single lead (``num_leads=1``), the integrated noise is a Brownian
+motion in the variance clock ``q(t) = a**2 * (t - t**2 + t**3 / 3)``. For
+Unified Horizon (``num_leads=L > 1``), normalized time ``t`` in ``[0, 1]`` is
+partitioned into ``L`` equal cells with cumulative variance clock
+``Q(t) = (cell) * a**2 / 3 + q(u(t))`` and ``Q(1) = L * a**2 / 3``. Lazy
+Gaussian bridges give exact joint laws at any finite set of queried times,
+without an SDE grid.
 """
 
 from bisect import bisect_left
@@ -22,6 +26,22 @@ def _validate_positive_int(value, name: str) -> None:
         raise ValueError(f"{name} must be a positive integer")
 
 
+def _cell_phase(t: float, num_leads: int) -> tuple[int, float]:
+    """Map normalized time t in [0, 1] to (0-based cell index, local phase u)."""
+    if num_leads == 1:
+        return 0, t
+    scaled = num_leads * t
+    cell = min(int(math.floor(scaled)), num_leads - 1)
+    u = min(max(scaled - cell, 0.0), 1.0)
+    return cell, u
+
+
+def _cell_unit_variance(u0: float, u1: float) -> float:
+    """Cancellation-free unit-amplitude variance integral of (1 - v)^2 on [u0, u1]."""
+    a, b = 1.0 - u0, 1.0 - u1
+    return (u1 - u0) * (a * a + a * b + b * b) / 3.0
+
+
 class _WeightedPathBase:
     """Shared time validation, variances and increments of ``M_t``.
 
@@ -34,6 +54,7 @@ class _WeightedPathBase:
         x: torch.Tensor,
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
+        num_leads: int = 1,
     ) -> None:
         if x.ndim < 2 or x.shape[0] == 0:
             raise ValueError("x must have a nonempty batch and a channel dimension")
@@ -42,11 +63,13 @@ class _WeightedPathBase:
         amplitude = float(gamma_multiplier)
         if not math.isfinite(amplitude) or amplitude < 0:
             raise ValueError("gamma_multiplier must be finite and nonnegative")
+        _validate_positive_int(num_leads, "num_leads")
         self.shape = x.shape
         self.device = x.device
         self.dtype = x.dtype
         self.gamma_multiplier = amplitude
         self.generator = generator
+        self.num_leads = num_leads
 
     def fork(self, generator: Optional[torch.Generator] = None):
         """Copy the observed path values, then independently refine between them.
@@ -65,6 +88,7 @@ class _WeightedPathBase:
         child.dtype = self.dtype
         child.gamma_multiplier = self.gamma_multiplier
         child.generator = generator
+        child.num_leads = self.num_leads
         self._copy_cache(child)
         return child
 
@@ -102,10 +126,21 @@ class _WeightedPathBase:
         values = [self._variance_between(a, b) for a, b in zip(starts, ends)]
         return torch.tensor(values, device=self.device, dtype=self.dtype)[:, None]
 
+    def _unit_variance_between(self, s: float, t: float) -> float:
+        """Cancellation-free unit-amplitude clock increment (Q(t) - Q(s)) / a^2."""
+        if self.num_leads == 1:
+            return _cell_unit_variance(s, t)
+        c_s, u_s = _cell_phase(s, self.num_leads)
+        c_t, u_t = _cell_phase(t, self.num_leads)
+        if c_s == c_t:
+            return _cell_unit_variance(u_s, u_t)
+        tail = (1.0 - u_s) ** 3 / 3.0
+        middle = (c_t - c_s - 1) / 3.0
+        head = _cell_unit_variance(0.0, u_t)
+        return tail + middle + head
+
     def _variance_between(self, s: float, t: float) -> float:
-        # Factor the difference of cubes to remain accurate on tiny intervals.
-        a, b = 1.0 - s, 1.0 - t
-        return self.gamma_multiplier**2 * (t - s) * (a * a + a * b + b * b) / 3.0
+        return self.gamma_multiplier**2 * self._unit_variance_between(s, t)
 
     def value(self, t) -> torch.Tensor:
         raise NotImplementedError
@@ -147,10 +182,16 @@ class WeightedBrownianPath(_WeightedPathBase):
         x: torch.Tensor,
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
+        num_leads: int = 1,
     ) -> None:
-        super().__init__(x, gamma_multiplier, generator)
+        super().__init__(x, gamma_multiplier, generator, num_leads=num_leads)
         zero = torch.zeros_like(x, requires_grad=False)
-        end = self._randn(x.shape) * (self.gamma_multiplier / math.sqrt(3.0))
+        end_scale = (
+            self.gamma_multiplier / math.sqrt(3.0)
+            if self.num_leads == 1
+            else self.gamma_multiplier * math.sqrt(self.num_leads / 3.0)
+        )
+        end = self._randn(x.shape) * end_scale
         self._times = [[0.0, 1.0] for _ in range(x.shape[0])]
         self._values = [[zero[b], end[b]] for b in range(x.shape[0])]
 
@@ -160,9 +201,15 @@ class WeightedBrownianPath(_WeightedPathBase):
         x: torch.Tensor,
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
+        num_leads: int = 1,
     ) -> "WeightedBrownianPath":
         """Sample a driver with the batch, state shape, device and dtype of x."""
-        return cls(x, gamma_multiplier=gamma_multiplier, generator=generator)
+        return cls(
+            x,
+            gamma_multiplier=gamma_multiplier,
+            generator=generator,
+            num_leads=num_leads,
+        )
 
     def _copy_cache(self, child) -> None:
         child._times = [times.copy() for times in self._times]
@@ -250,8 +297,14 @@ class KarhunenLoeveBrownianPath(_WeightedPathBase):
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
         num_modes: int = 4,
+        num_leads: int = 1,
     ) -> None:
-        super().__init__(x, gamma_multiplier, generator)
+        super().__init__(x, gamma_multiplier, generator, num_leads=num_leads)
+        if self.num_leads != 1:
+            raise ValueError(
+                "KarhunenLoeveBrownianPath only supports num_leads=1; "
+                "use ShiftedLegendreBrownianPath or WeightedBrownianPath for Unified Horizon."
+            )
         _validate_positive_int(num_modes, "num_modes")
         self.num_modes = num_modes
         self._xi = self._randn((x.shape[0], num_modes, *x.shape[1:]))
@@ -267,6 +320,7 @@ class KarhunenLoeveBrownianPath(_WeightedPathBase):
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
         num_modes: int = 4,
+        num_leads: int = 1,
     ) -> "KarhunenLoeveBrownianPath":
         """Sample a driver with the batch, state shape, device and dtype of x."""
         return cls(
@@ -274,6 +328,7 @@ class KarhunenLoeveBrownianPath(_WeightedPathBase):
             gamma_multiplier=gamma_multiplier,
             generator=generator,
             num_modes=num_modes,
+            num_leads=num_leads,
         )
 
     def _copy_cache(self, child) -> None:
@@ -461,12 +516,18 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
         num_modes: int = 4,
+        num_leads: int = 1,
     ) -> None:
-        super().__init__(x, gamma_multiplier, generator)
+        super().__init__(x, gamma_multiplier, generator, num_leads=num_leads)
         _validate_positive_int(num_modes, "num_modes")
         self.num_modes = num_modes
         modes = torch.arange(num_modes, dtype=torch.float64)
-        mode_std = (self.gamma_multiplier / torch.sqrt(3.0 * (2.0 * modes + 1.0))).to(
+        amplitude = (
+            self.gamma_multiplier
+            if self.num_leads == 1
+            else self.gamma_multiplier * math.sqrt(self.num_leads)
+        )
+        mode_std = (amplitude / torch.sqrt(3.0 * (2.0 * modes + 1.0))).to(
             device=self.device, dtype=self.dtype
         )
         scale = mode_std.reshape(1, num_modes, *([1] * (len(self.shape) - 1)))
@@ -481,6 +542,7 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
         gamma_multiplier: float = 1.0,
         generator: Optional[torch.Generator] = None,
         num_modes: int = 4,
+        num_leads: int = 1,
     ) -> "ShiftedLegendreBrownianPath":
         """Sample a driver with the batch, state shape, device and dtype of x."""
         return cls(
@@ -488,6 +550,7 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
             gamma_multiplier=gamma_multiplier,
             generator=generator,
             num_modes=num_modes,
+            num_leads=num_leads,
         )
 
     def _copy_cache(self, child) -> None:
@@ -659,12 +722,29 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
         if num_features != self.num_modes:
             raise ValueError("num_features must equal the number of Legendre modes")
         feats = self._features_on_interval(starts.tolist(), ends.tolist())
-        a = 1.0 - starts
-        b = 1.0 - ends
-        denom = (ends - starts) * (a * a + a * b + b * b)
-        active = ends > starts
-        safe_denom = torch.where(active, denom, torch.ones_like(denom))
-        rate = torch.where(active, 3.0 * a * a / safe_denom, torch.zeros_like(denom))
+        if self.num_leads == 1:
+            a = 1.0 - starts
+            b = 1.0 - ends
+            denom = (ends - starts) * (a * a + a * b + b * b)
+            active = ends > starts
+            safe_denom = torch.where(active, denom, torch.ones_like(denom))
+            rate = torch.where(
+                active, 3.0 * a * a / safe_denom, torch.zeros_like(denom)
+            )
+        else:
+            rate_vals = []
+            for start, end in zip(starts.tolist(), ends.tolist()):
+                if end <= start:
+                    rate_vals.append(0.0)
+                    continue
+                _, u_s = _cell_phase(start, self.num_leads)
+                dq_unit = self._unit_variance_between(start, end)
+                if dq_unit <= 0.0:
+                    rate_vals.append(0.0)
+                else:
+                    q_prime_unit = self.num_leads * (1.0 - u_s) ** 2
+                    rate_vals.append(q_prime_unit / dq_unit)
+            rate = torch.tensor(rate_vals, dtype=torch.float64)
         d_mat = _legendre_start_derivative_matrix(num_features).to(
             device=self.device, dtype=self.dtype
         )

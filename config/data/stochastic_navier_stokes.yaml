@@ -1,5 +1,6 @@
 # @package _global_
 len_field_history: 5
+horizon_steps: 1
 mask_path: null
 
 preprocesser:
@@ -20,6 +21,7 @@ train_data:
     paths: [data/stochastic_navier_stokes]
     files: [data.npz]
     len_field_history: ${len_field_history}
+    horizon_steps: ${horizon_steps}
     tajectories_ids: (0, 160)
 
 val_data:
@@ -31,6 +33,7 @@ val_data:
     paths: [data/stochastic_navier_stokes]
     files: [data.npz]
     len_field_history: ${len_field_history}
+    horizon_steps: ${horizon_steps}
     tajectories_ids: (160, 180)
 
 test_data:

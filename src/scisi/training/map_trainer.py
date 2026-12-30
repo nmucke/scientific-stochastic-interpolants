@@ -209,6 +209,16 @@ class MapTrainer(Trainer):
                 f"choose from {sorted(OFF_DIAGONAL_LOSSES)}"
             )
         brownian_features = getattr(model, "brownian_features", None)
+        horizon_steps = getattr(model, "horizon_steps", 1)
+        if (
+            horizon_steps > 1
+            and brownian_features not in (None, "local", "shifted_legendre")
+        ):
+            raise ValueError(
+                f"Unified Horizon (horizon_steps={horizon_steps}) does not support "
+                f"model.brownian_features={brownian_features!r}; "
+                "use 'shifted_legendre' or 'local'."
+            )
         if (
             off_diagonal in ("wong_zakai", "wong_zakai_imf")
             and brownian_features not in (None, "shifted_legendre")

@@ -251,40 +251,111 @@ def evaluate_model(
                     # Repeat the same seed across numerical budgets. This is a
                     # common random seed, not a claim of shared Brownian paths.
                     seed_everything(seed + 10000 * trajectory + 100 * origin)
-                    for lead in range(1, forecast_horizon + 1):
-                        nfe[0] = 0
-                        _sync(device)
-                        start = time.perf_counter()
-                        with torch.no_grad():
-                            ensemble, history = model.sample(
-                                field_history=history,
-                                batch_size=ensemble_size,
-                                num_steps=int(steps),
-                                base=(
-                                    history[..., -1]
-                                    if isinstance(model, FollmerStochasticInterpolant)
-                                    else None
-                                ),
-                                return_field_history=True,
+                    horizon = getattr(model, "horizon_steps", 1)
+                    if horizon == 1:
+                        for lead in range(1, forecast_horizon + 1):
+                            nfe[0] = 0
+                            _sync(device)
+                            start = time.perf_counter()
+                            with torch.no_grad():
+                                ensemble, history = model.sample(
+                                    field_history=history,
+                                    batch_size=ensemble_size,
+                                    num_steps=int(steps),
+                                    base=(
+                                        history[..., -1]
+                                        if isinstance(model, FollmerStochasticInterpolant)
+                                        else None
+                                    ),
+                                    return_field_history=True,
+                                )
+                            _sync(device)
+                            seconds = time.perf_counter() - start
+                            # Rank ties use random draws; scoring must not alter the
+                            # random stream used by the next physical forecast.
+                            with torch.random.fork_rng(devices=[]):
+                                metrics = forecast_metrics(ensemble, target[..., lead - 1])
+                            rows.append(
+                                {
+                                    "trajectory": trajectory + trajectory_offset,
+                                    "origin": origin,
+                                    "lead": lead,
+                                    "num_steps": int(steps),
+                                    "ensemble_size": ensemble_size,
+                                    "seconds": seconds,
+                                    "nfe": nfe[0],
+                                    **metrics,
+                                }
                             )
-                        _sync(device)
-                        seconds = time.perf_counter() - start
-                        # Rank ties use random draws; scoring must not alter the
-                        # random stream used by the next physical forecast.
-                        with torch.random.fork_rng(devices=[]):
-                            metrics = forecast_metrics(ensemble, target[..., lead - 1])
-                        rows.append(
-                            {
-                                "trajectory": trajectory + trajectory_offset,
-                                "origin": origin,
-                                "lead": lead,
-                                "num_steps": int(steps),
-                                "ensemble_size": ensemble_size,
-                                "seconds": seconds,
-                                "nfe": nfe[0],
-                                **metrics,
-                            }
-                        )
+                    else:
+                        # Unified Horizon: advance in horizon-lead macro-blocks on
+                        # one shared Brownian path, scoring each emitted knot lead.
+                        block_history = model._repeat_condition(history, ensemble_size)
+                        trajectory_states = [
+                            block_history[..., i].cpu() for i in range(length)
+                        ]
+                        offset = 0
+                        while offset < forecast_horizon:
+                            block_steps = min(horizon, forecast_horizon - offset)
+                            hist_dev = block_history.to(model.device, model.dtype)
+                            x = hist_dev[..., -1]
+                            brownian_path = None
+                            for lead_in_block in range(block_steps):
+                                lead = offset + lead_in_block + 1
+                                t_start = lead_in_block / horizon
+                                t_end = (lead_in_block + 1) / horizon
+                                nfe[0] = 0
+                                _sync(device)
+                                start = time.perf_counter()
+                                with torch.no_grad():
+                                    if brownian_path is None:
+                                        brownian_path = model.make_brownian_path(x)
+                                    if int(steps) == 1:
+                                        x = model.map(
+                                            x,
+                                            t_start,
+                                            t_end,
+                                            hist_dev,
+                                            brownian_path=brownian_path,
+                                        )
+                                    else:
+                                        times = torch.linspace(
+                                            t_start,
+                                            t_end,
+                                            int(steps) + 1,
+                                            device=x.device,
+                                            dtype=x.dtype,
+                                        )
+                                        for s_t, e_t in zip(times[:-1], times[1:]):
+                                            x = model.map(
+                                                x,
+                                                s_t,
+                                                e_t,
+                                                hist_dev,
+                                                brownian_path=brownian_path,
+                                            )
+                                    ensemble = x.detach().cpu()
+                                _sync(device)
+                                seconds = time.perf_counter() - start
+                                trajectory_states.append(ensemble)
+                                with torch.random.fork_rng(devices=[]):
+                                    metrics = forecast_metrics(
+                                        ensemble, target[..., lead - 1]
+                                    )
+                                rows.append(
+                                    {
+                                        "trajectory": trajectory + trajectory_offset,
+                                        "origin": origin,
+                                        "lead": lead,
+                                        "num_steps": int(steps),
+                                        "ensemble_size": ensemble_size,
+                                        "seconds": seconds,
+                                        "nfe": nfe[0],
+                                        **metrics,
+                                    }
+                                )
+                            block_history = torch.stack(trajectory_states[-length:], -1)
+                            offset += block_steps
                 if output_dir is not None:
                     destination = Path(output_dir)
                     destination.mkdir(parents=True, exist_ok=True)
