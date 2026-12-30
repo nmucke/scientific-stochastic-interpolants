@@ -19,6 +19,7 @@ from contextlib import contextmanager
 import copy
 import logging
 import math
+from pathlib import Path
 
 import torch
 import torch.autograd.forward_ad as fwAD
@@ -29,6 +30,33 @@ from scisi.training.loss_functions import cross_pair_energy_score
 from scisi.training.trainer import Trainer
 
 logger = logging.getLogger(__name__)
+
+
+def load_init_weights(checkpoint_dir, model, ema_model=None, device="cpu"):
+    """Load model (and optional EMA) weights from a checkpoint directory.
+
+    Used to warm-start fine-tuning (e.g. Stage-2 unrolled training from a
+    Stage-1 unified-horizon checkpoint) without restoring epoch counters,
+    optimizer/scheduler state, or early-stopping baselines.
+    """
+    directory = Path(checkpoint_dir)
+    model_path = directory / "model.pth"
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Expected model checkpoint at {model_path}")
+    model.load_state_dict(
+        torch.load(model_path, map_location=device, weights_only=True),
+        strict=True,
+    )
+    if ema_model is not None:
+        ema_path = directory / "ema.pth"
+        if ema_path.is_file():
+            ema_model.load_state_dict(
+                torch.load(ema_path, map_location=device, weights_only=True),
+                strict=True,
+            )
+        else:
+            ema_model.load_state_dict(model.state_dict(), strict=True)
+        ema_model.eval().requires_grad_(False)
 
 
 @contextmanager

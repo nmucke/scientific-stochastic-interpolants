@@ -12,6 +12,8 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
+from scisi.training.map_trainer import load_init_weights
+
 logger = logging.getLogger(__name__)
 
 
@@ -41,6 +43,19 @@ def run_training(cfg):
         raise RuntimeError(
             "CUDA requested but unavailable; set trainer.device=cpu explicitly"
         )
+    if cfg.get("init_checkpoint_dir"):
+        if cfg.get("teacher_checkpoint_dir"):
+            raise ValueError(
+                "Specify at most one of init_checkpoint_dir and teacher_checkpoint_dir."
+            )
+        if cfg.trainer.get("resume_from"):
+            raise ValueError(
+                "Specify at most one of init_checkpoint_dir and trainer.resume_from."
+            )
+        if not (Path(cfg.init_checkpoint_dir) / "model.pth").is_file():
+            raise FileNotFoundError(
+                f"Expected model checkpoint at {Path(cfg.init_checkpoint_dir) / 'model.pth'}"
+            )
     output = Path(cfg.trainer.checkpoint_dir)
     output.mkdir(parents=True, exist_ok=True)
     if (output / "model.pth").exists() and not cfg.get("overwrite", False):
@@ -91,6 +106,14 @@ def run_training(cfg):
         loss_fn=instantiate(cfg.loss_fn),
         tracker=tracker,
     )
+    if cfg.get("init_checkpoint_dir"):
+        logger.info("Warm-starting weights from %s", cfg.init_checkpoint_dir)
+        load_init_weights(
+            cfg.init_checkpoint_dir,
+            model,
+            ema_model=getattr(trainer, "ema_model", None),
+            device=device,
+        )
     try:
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True
@@ -113,6 +136,7 @@ def run_training(cfg):
         "train_examples": len(train_loader.dataset),
         "val_examples": len(val_loader.dataset),
         "teacher_checkpoint_dir": cfg.get("teacher_checkpoint_dir"),
+        "init_checkpoint_dir": cfg.get("init_checkpoint_dir"),
     }
     (output / "metadata.json").write_text(json.dumps(metadata, indent=2))
     logger.info(

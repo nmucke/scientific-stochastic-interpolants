@@ -6,6 +6,7 @@ seed: 0
 num_threads: 4
 overwrite: false
 teacher_checkpoint_dir: null  # optional drift-model checkpoint to warm-start from
+init_checkpoint_dir: null  # optional map checkpoint dir (model.pth / ema.pth) to fine-tune from
 
 experiment_tracking:
   enabled: false  # only read by scisi.bin.main_map_model_train
