@@ -10,6 +10,7 @@ trainer.resume_from=checkpoints/<project>/<run name>/last.pth.
 """
 
 import logging
+from pathlib import Path
 import random
 
 import hydra
@@ -22,6 +23,7 @@ import trackio
 from omegaconf import DictConfig, OmegaConf
 
 from scisi.architectures.architecture_utils import count_model_parameters
+from scisi.training.map_trainer import load_init_weights
 from scisi.utils.device_utils import set_device
 
 torch.set_default_dtype(torch.float32)
@@ -71,6 +73,21 @@ def main(cfg: DictConfig) -> None:
 
     is_map_model = cfg.trainer._target_.endswith("MapTrainer")
     logger.info(f"Model: {cfg.model_name} ({'map' if is_map_model else 'flow'} model)")
+
+    init_dir = cfg.get("init_checkpoint_dir")
+    if init_dir:
+        if cfg.get("teacher_checkpoint_dir"):
+            raise ValueError(
+                "Specify at most one of init_checkpoint_dir and teacher_checkpoint_dir."
+            )
+        if cfg.trainer.get("resume_from"):
+            raise ValueError(
+                "Specify at most one of init_checkpoint_dir and trainer.resume_from."
+            )
+        if not (Path(init_dir) / "model.pth").is_file():
+            raise FileNotFoundError(
+                f"Expected model checkpoint at {Path(init_dir) / 'model.pth'}"
+            )
 
     logger.info(f"Instantiating experiment tracking...")
     # A resumed run keeps its name, and with it its checkpoint directory;
@@ -157,6 +174,15 @@ def main(cfg: DictConfig) -> None:
         val_dataloader=val_dataloader,
         tracker=tracker,
     )
+
+    if init_dir:
+        logger.info(f"Warm-starting weights from checkpoint: {init_dir}")
+        load_init_weights(
+            init_dir,
+            model,
+            ema_model=getattr(trainer, "ema_model", None),
+            device=cfg.trainer.device,
+        )
 
     # Save the resolved config (including the final checkpoint_dir) with the run.
     OmegaConf.save(cfg, f"{checkpoint_dir}/config.yaml", resolve=True)

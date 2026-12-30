@@ -800,3 +800,146 @@ def test_hydra_config_toggle_unroll_steps(tmp_path):
     assert trainer.unroll_ensemble_size == 6
     assert trainer.unroll_score_weight == 0.5
     assert trainer.unroll_gt_prob == 0.25
+
+
+def test_load_init_weights_loads_model_and_ema_and_falls_back(tmp_path):
+    """load_init_weights loads model.pth + ema.pth, or copies model.pth when ema.pth is absent."""
+    from scisi.training.map_trainer import load_init_weights
+
+    torch.manual_seed(10)
+    src_model = _make_ito_model(horizon_steps=2)
+    torch.manual_seed(20)
+    src_ema = _make_ito_model(horizon_steps=2)
+    ckpt_with_ema = tmp_path / "stage1_with_ema"
+    ckpt_with_ema.mkdir()
+    torch.save(src_model.state_dict(), ckpt_with_ema / "model.pth")
+    torch.save(src_ema.state_dict(), ckpt_with_ema / "ema.pth")
+
+    torch.manual_seed(30)
+    dst_model = _make_ito_model(horizon_steps=2)
+    torch.manual_seed(40)
+    dst_ema = _make_ito_model(horizon_steps=2)
+    load_init_weights(ckpt_with_ema, dst_model, ema_model=dst_ema, device="cpu")
+
+    for p_src, p_dst in zip(src_model.parameters(), dst_model.parameters()):
+        assert torch.equal(p_src, p_dst)
+    for p_src, p_dst in zip(src_ema.parameters(), dst_ema.parameters()):
+        assert torch.equal(p_src, p_dst)
+        assert not p_dst.requires_grad
+    assert not dst_ema.training
+
+    # Fallback when ema.pth is absent: ema_model copies model.pth.
+    ckpt_no_ema = tmp_path / "stage1_no_ema"
+    ckpt_no_ema.mkdir()
+    torch.save(src_model.state_dict(), ckpt_no_ema / "model.pth")
+
+    torch.manual_seed(50)
+    dst_model2 = _make_ito_model(horizon_steps=2)
+    torch.manual_seed(60)
+    dst_ema2 = _make_ito_model(horizon_steps=2)
+    load_init_weights(ckpt_no_ema, dst_model2, ema_model=dst_ema2, device="cpu")
+    for p_src, p_dst in zip(src_model.parameters(), dst_ema2.parameters()):
+        assert torch.equal(p_src, p_dst)
+        assert not p_dst.requires_grad
+
+    with pytest.raises(FileNotFoundError, match="model.pth"):
+        load_init_weights(tmp_path / "missing", dst_model2, device="cpu")
+
+
+def test_init_checkpoint_dir_hydra_and_stage2_fine_tuning(tmp_path):
+    """Hydra exposes init_checkpoint_dir and Stage-2 fine-tuning starts with fresh epoch/early-stopping."""
+    from scisi.bin.main_map_model_train import run_training
+    from scisi.training.map_trainer import load_init_weights
+
+    # Stage 1: train 1 epoch of Unified Horizon (horizon_steps=2, unroll_steps=0).
+    stage1_dir = tmp_path / "stage1"
+    torch.manual_seed(1)
+    model1 = _make_ito_model(horizon_steps=2)
+    stage1_batch = {
+        "base": torch.randn(2, 1, 8, 8),
+        "target": torch.randn(2, 1, 8, 8, 2),
+        "field_history": torch.randn(2, 1, 8, 8, 2),
+        "t": torch.rand(2, 1),
+        "noise": torch.randn(2, 1, 8, 8),
+    }
+    trainer1 = MapTrainer(
+        model=model1,
+        train_dataloader=[stage1_batch],
+        val_dataloader=[stage1_batch],
+        optimizer=torch.optim.AdamW(model1.parameters(), lr=1e-3),
+        device="cpu",
+        checkpoint_dir=str(stage1_dir),
+        num_epochs=1,
+        diagonal_epochs=0,
+        warmup_epochs=0,
+        off_diagonal="wong_zakai_imf",
+        unroll_steps=0,
+    )
+    trainer1.train()
+    assert (stage1_dir / "model.pth").is_file()
+    assert (stage1_dir / "ema.pth").is_file()
+
+    # Stage 2: warm-start Unrolled Training from Stage 1 into a new directory.
+    stage2_dir = tmp_path / "stage2"
+    torch.manual_seed(99)
+    model2 = _make_ito_model(horizon_steps=2)
+    stage2_batch = {
+        "base": torch.randn(2, 1, 8, 8),
+        "target": torch.randn(2, 1, 8, 8, 4),
+        "field_history": torch.randn(2, 1, 8, 8, 2),
+        "t": torch.rand(2, 1),
+        "noise": torch.randn(2, 1, 8, 8),
+    }
+    trainer2 = MapTrainer(
+        model=model2,
+        train_dataloader=[stage2_batch],
+        val_dataloader=[stage2_batch],
+        optimizer=torch.optim.AdamW(model2.parameters(), lr=5e-4),
+        device="cpu",
+        checkpoint_dir=str(stage2_dir),
+        num_epochs=1,
+        diagonal_epochs=0,
+        warmup_epochs=0,
+        off_diagonal="wong_zakai_imf",
+        unroll_steps=2,
+        unroll_ensemble_size=4,
+    )
+    load_init_weights(stage1_dir, model2, ema_model=trainer2.ema_model, device="cpu")
+    assert trainer2.epoch == 0
+    assert trainer2.early_stopping.best_loss == float("inf")
+    trainer2.train()
+    assert (stage2_dir / "model.pth").is_file()
+    assert (stage2_dir / "ema.pth").is_file()
+
+    # Hydra config defaults init_checkpoint_dir to null and accepts overrides.
+    config_dir = str(Path(__file__).resolve().parents[1] / "config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        cfg_default = compose(
+            config_name="stochastic_navier_stokes",
+            overrides=["models=ito_map"],
+        )
+        cfg_conflict_teacher = compose(
+            config_name="stochastic_navier_stokes",
+            overrides=[
+                "models=ito_map",
+                f"init_checkpoint_dir={stage1_dir}",
+                f"teacher_checkpoint_dir={stage1_dir}",
+                "trainer.device=cpu",
+                f"trainer.checkpoint_dir={tmp_path / 'unused1'}",
+            ],
+        )
+        cfg_conflict_resume = compose(
+            config_name="stochastic_navier_stokes",
+            overrides=[
+                "models=ito_map",
+                f"init_checkpoint_dir={stage1_dir}",
+                f"trainer.resume_from={stage1_dir / 'last.pth'}",
+                "trainer.device=cpu",
+                f"trainer.checkpoint_dir={tmp_path / 'unused2'}",
+            ],
+        )
+    assert cfg_default.init_checkpoint_dir is None
+    with pytest.raises(ValueError, match="teacher_checkpoint_dir"):
+        run_training(cfg_conflict_teacher)
+    with pytest.raises(ValueError, match="resume_from"):
+        run_training(cfg_conflict_resume)
