@@ -18,6 +18,11 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
     """Dataset for the stochastic Navier-Stokes data."""
 
     horizon_steps: int = 1
+    unroll_steps: int = 0
+
+    @property
+    def total_future(self) -> int:
+        return self.horizon_steps * max(self.unroll_steps, 1)
 
     def __init__(
         self,
@@ -28,6 +33,7 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         preprocesser: Preprocesser | None = None,
         train_or_test: str = "train",
         horizon_steps: int = 1,
+        unroll_steps: int = 0,
     ) -> None:
         """
         Initialize the dataset.
@@ -39,7 +45,8 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
             tajectories_ids: List of trajectories ids to load. (a,b) to load trajectories from a to b.
             preprocesser: Preprocesser to use.
             train_or_test: Train or test.
-            horizon_steps: Number of future lead steps per window (1 for single-lead, >1 for Unified Horizon).
+            horizon_steps: Number of future lead steps per block (1 for single-lead, >1 for Unified Horizon).
+            unroll_steps: Number of blocks to unroll during Unrolled Training (0 = off).
         """
         if (
             isinstance(horizon_steps, bool)
@@ -47,6 +54,12 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
             or horizon_steps < 1
         ):
             raise ValueError("horizon_steps must be a positive integer.")
+        if (
+            isinstance(unroll_steps, bool)
+            or not isinstance(unroll_steps, int)
+            or unroll_steps < 0
+        ):
+            raise ValueError("unroll_steps must be a non-negative integer.")
         self.data = load_stochastic_navier_stokes(paths, files)
         self.data = torch.from_numpy(self.data)
         self.data = torch.permute(
@@ -55,6 +68,7 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         self.data = self.data.unsqueeze(1)
         self.len_field_history = len_field_history
         self.horizon_steps = horizon_steps
+        self.unroll_steps = unroll_steps
         self.preprocesser = preprocesser
         self.train_or_test = train_or_test
 
@@ -82,23 +96,26 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
 
         Returns:
             torch.Tensor: Data windows.
-                [num_trajectories * (num_steps - len_field_history - horizon_steps),
-                 num_channels, height, width, len_field_history + horizon_steps]
+                [num_trajectories * (num_steps - len_field_history - total_future),
+                 num_channels, height, width, len_field_history + total_future]
         """
-        window_size = self.len_field_history + self.horizon_steps
+        window_size = self.len_field_history + self.total_future
         steps_per_trajectory = self.num_steps - window_size
         if steps_per_trajectory < 1:
             raise ValueError(
                 f"Trajectories have {self.num_steps} steps, which is too short for "
-                f"len_field_history={self.len_field_history} and "
-                f"horizon_steps={self.horizon_steps}."
+                f"len_field_history={self.len_field_history}, "
+                f"horizon_steps={self.horizon_steps}, and "
+                f"unroll_steps={self.unroll_steps} "
+                f"(total_future={self.total_future})."
             )
 
         logger.info(
             f"Preparing data windows for {self.num_trajectories} "
             f"trajectories with {self.num_steps} steps, "
-            f"{self.len_field_history} history, and "
-            f"{self.horizon_steps} horizon_steps."
+            f"{self.len_field_history} history, "
+            f"{self.horizon_steps} horizon_steps, and "
+            f"{self.unroll_steps} unroll_steps."
         )
 
         data = torch.zeros(
@@ -122,7 +139,7 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
         if self.train_or_test == "train":
             return int(
                 self.num_trajectories
-                * (self.num_steps - self.len_field_history - self.horizon_steps)
+                * (self.num_steps - self.len_field_history - self.total_future)
             )
         else:
             return int(self.num_trajectories)
@@ -135,11 +152,11 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
             dict: Sample.
                 'field_history': Field history. [C, H, W, len_field_history]
                 'base': Base. [C, H, W]
-                'target': Target. [C, H, W] when horizon_steps == 1, or
-                    [C, H, W, horizon_steps] for Unified Horizon (horizon_steps > 1).
+                'target': Target. [C, H, W] when total_future == 1, or
+                    [C, H, W, total_future] for Unified Horizon / Unrolled Training.
         """
-        horizon_steps = self.horizon_steps
-        if horizon_steps == 1:
+        total_future = self.total_future
+        if total_future == 1:
             field_history = sample[:, :, :, :-1]
             base = sample[:, :, :, -2]
             target = sample[:, :, :, -1]
@@ -158,9 +175,9 @@ class StochasticNavierStokesDataset(torch.utils.data.Dataset):
                 "target": sample["target"],
             }
 
-        field_history = sample[:, :, :, :-horizon_steps]
+        field_history = sample[:, :, :, :-total_future]
         base = field_history[:, :, :, -1]
-        target = sample[:, :, :, -horizon_steps:]
+        target = sample[:, :, :, -total_future:]
         if self.preprocesser is not None:
             transformed = self.preprocesser.transform(
                 base=base,

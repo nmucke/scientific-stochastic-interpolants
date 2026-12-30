@@ -558,6 +558,43 @@ class ShiftedLegendreBrownianPath(_WeightedPathBase):
         child._times = [times.copy() for times in self._times]
         child._coeffs = [coeffs.copy() for coeffs in self._coeffs]
 
+    def negate(
+        self, generator: Optional[torch.Generator] = None
+    ) -> "ShiftedLegendreBrownianPath":
+        """Return the exact antithetic twin path with negated cached modes.
+
+        Pre-refine the parent path to all required query times before calling
+        ``negate()`` so every queried interval returns the exact negated cached
+        realization without drawing independent conditional bridges.
+        """
+        child = self.fork(generator=generator)
+        child._coeffs = [[-c for c in coeffs] for coeffs in self._coeffs]
+        return child
+
+    def interleave_antithetic(
+        self, generator: Optional[torch.Generator] = None
+    ) -> "ShiftedLegendreBrownianPath":
+        """Return a doubled-batch path interleaving each entry with its negated twin.
+
+        Entry ``2 * k`` holds a copy of parent entry ``k`` and entry ``2 * k + 1``
+        holds its exact negative from ``self.negate()``. Pre-refine ``self`` to
+        all required query times before calling this method.
+        """
+        twin = self.negate(generator=generator)
+        combined = self.fork(generator=generator)
+        combined.shape = (2 * self.shape[0], *self.shape[1:])
+        combined._times = [
+            times.copy()
+            for pair in zip(self._times, twin._times)
+            for times in pair
+        ]
+        combined._coeffs = [
+            coeffs.copy()
+            for pair in zip(self._coeffs, twin._coeffs)
+            for coeffs in pair
+        ]
+        return combined
+
     def _ensure_times(self, query: list[Optional[float]]) -> list[Optional[int]]:
         indices: list[Optional[int]] = [None] * self.shape[0]
         missing = []
