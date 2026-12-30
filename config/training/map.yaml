@@ -45,5 +45,10 @@ trainer:
   warmup_epochs: 10  # then ramp the off-diagonal weight up linearly over this many epochs
   endpoint_probability: 0.25
   ema_decay: 0.99
+  unroll_steps: ${oc.select:unroll_steps,0}  # 0 = off; >0 enables Unrolled Training over this many blocks
+  unroll_ensemble_size: 4  # even integer >= 4 (antithetic pairs)
+  unroll_nfe: 1  # sub-steps per 1-lead step when horizon_steps == 1 (ignored when horizon_steps > 1)
+  unroll_score_weight: 1.0
+  unroll_gt_prob: 0.5  # probability of anchoring Pathway A on clean initial history
   max_train_batches: 1000
   max_val_batches: 8

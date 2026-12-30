@@ -1,6 +1,7 @@
 # @package _global_
 len_field_history: 5
 horizon_steps: 1
+unroll_steps: 0
 mask_path: null
 
 preprocesser:
@@ -22,6 +23,7 @@ train_data:
     files: [data.npz]
     len_field_history: ${len_field_history}
     horizon_steps: ${horizon_steps}
+    unroll_steps: ${unroll_steps}
     tajectories_ids: (0, 160)
 
 val_data:
@@ -34,6 +36,7 @@ val_data:
     files: [data.npz]
     len_field_history: ${len_field_history}
     horizon_steps: ${horizon_steps}
+    unroll_steps: ${unroll_steps}
     tajectories_ids: (160, 180)
 
 test_data:

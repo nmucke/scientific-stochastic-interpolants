@@ -18,11 +18,14 @@ EMA copy of the student providing the targets:
 from contextlib import contextmanager
 import copy
 import logging
+import math
 
 import torch
 import torch.autograd.forward_ad as fwAD
+from torch.utils.checkpoint import checkpoint
 
 from scisi.models.base_map_model import spatial_time
+from scisi.training.loss_functions import cross_pair_energy_score
 from scisi.training.trainer import Trainer
 
 logger = logging.getLogger(__name__)
@@ -182,6 +185,10 @@ class MapTrainer(Trainer):
     """Self-distillation of a map model with an EMA teacher.
 
     ``off_diagonal`` selects the off-diagonal loss (see OFF_DIAGONAL_LOSSES).
+    Setting ``unroll_steps > 0`` enables Unrolled Training: differentiable
+    antithetic ensemble rollouts over ``unroll_steps`` blocks combining
+    pushforward diagonal/off-diagonal anchoring (Pathway A) with the cross-pair
+    unbiased Energy Score across all unrolled leads (Pathway B).
 
     Besides the base checkpoints, saves ``ema.pth`` (EMA weights of the best
     epoch) and includes the EMA model in ``last.pth``.
@@ -196,6 +203,11 @@ class MapTrainer(Trainer):
         warmup_epochs=0,
         endpoint_probability=0.25,
         ema_decay=0.99,
+        unroll_steps=0,
+        unroll_ensemble_size=4,
+        unroll_nfe=1,
+        unroll_score_weight=1.0,
+        unroll_gt_prob=0.5,
         **kwargs,
     ):
         # Validate config before Trainer.__init__ creates checkpoint_dir.
@@ -227,12 +239,49 @@ class MapTrainer(Trainer):
                 "Wong-Zakai off-diagonal loss requires "
                 "model.brownian_features='shifted_legendre' for stochastic Itô maps."
             )
+        if (
+            isinstance(unroll_steps, bool)
+            or not isinstance(unroll_steps, int)
+            or unroll_steps < 0
+        ):
+            raise ValueError("unroll_steps must be a non-negative integer.")
+        if (
+            isinstance(unroll_ensemble_size, bool)
+            or not isinstance(unroll_ensemble_size, int)
+            or unroll_ensemble_size < 4
+            or unroll_ensemble_size % 2 != 0
+        ):
+            raise ValueError(
+                "unroll_ensemble_size must be an even integer >= 4."
+            )
+        if (
+            isinstance(unroll_nfe, bool)
+            or not isinstance(unroll_nfe, int)
+            or unroll_nfe < 1
+        ):
+            raise ValueError("unroll_nfe must be a positive integer.")
+        score_weight = float(unroll_score_weight)
+        if not math.isfinite(score_weight) or score_weight < 0.0:
+            raise ValueError("unroll_score_weight must be finite and non-negative.")
+        gt_prob = float(unroll_gt_prob)
+        if not math.isfinite(gt_prob) or not (0.0 <= gt_prob <= 1.0):
+            raise ValueError("unroll_gt_prob must lie in [0, 1].")
+        if unroll_steps > 0 and brownian_features != "shifted_legendre":
+            raise ValueError(
+                "Unrolled training requires a FollmerItoMapModel with "
+                "model.brownian_features='shifted_legendre'."
+            )
         super().__init__(*args, **kwargs)
         self.off_diagonal_weight = float(off_diagonal_weight)
         self.diagonal_epochs = int(diagonal_epochs)
         self.warmup_epochs = int(warmup_epochs)
         self.endpoint_probability = float(endpoint_probability)
         self.ema_decay = float(ema_decay)
+        self.unroll_steps = unroll_steps
+        self.unroll_ensemble_size = unroll_ensemble_size
+        self.unroll_nfe = unroll_nfe
+        self.unroll_score_weight = score_weight
+        self.unroll_gt_prob = gt_prob
         self.ema_model = copy.deepcopy(self.model).eval().requires_grad_(False)
         self.validating = False
         self.off_diagonal_loss = OFF_DIAGONAL_LOSSES[off_diagonal]
@@ -271,36 +320,249 @@ class MapTrainer(Trainer):
             return self.off_diagonal_weight
         return self.off_diagonal_weight * min(1.0, (epoch + 1) / self.warmup_epochs)
 
+    @staticmethod
+    def _slice_block_target(targets_all, block_idx, horizon_steps):
+        if horizon_steps == 1:
+            return targets_all[..., block_idx]
+        start = block_idx * horizon_steps
+        return targets_all[..., start : start + horizon_steps]
+
+    def _make_antithetic_path(self, x_members, batch_size, ensemble_size, interior_times):
+        """Sample P = M // 2 paths, pre-refine at query times, and interleave exact twins."""
+        half = ensemble_size // 2
+        parent = self.model.make_brownian_path(x_members[: batch_size * half])
+        for t_pt in interior_times:
+            parent.value(t_pt)
+        return parent.interleave_antithetic()
+
+    def _rollout_block(self, x, history, extra_conds, path, times):
+        """Advance one unroll block (1-lead multi-NFE or Unified Horizon parallel knots)."""
+        horizon_steps = getattr(self.model, "horizon_steps", 1)
+        if horizon_steps == 1:
+            state = x
+            for s_t, e_t in zip(times[:-1], times[1:]):
+                state = self.model.map(
+                    state,
+                    s_t,
+                    e_t,
+                    field_history=history,
+                    brownian_path=path,
+                    **extra_conds,
+                )
+            block_preds = state.unsqueeze(-1)
+        else:
+            t0 = times[0]
+            preds = [
+                self.model.map(
+                    x,
+                    t0,
+                    times[ell],
+                    field_history=history,
+                    brownian_path=path,
+                    **extra_conds,
+                )
+                for ell in range(1, horizon_steps + 1)
+            ]
+            block_preds = torch.stack(preds, dim=-1)
+
+        next_x = block_preds[..., -1]
+        if history is None:
+            return next_x, None, block_preds
+        hist_len = history.shape[-1]
+        if horizon_steps >= hist_len:
+            next_history = block_preds[..., -hist_len:]
+        else:
+            next_history = torch.cat(
+                [history[..., horizon_steps:], block_preds], dim=-1
+            )
+        return next_x, next_history, block_preds
+
+    def _diagonal_and_off_diagonal(
+        self, base, target, t_diag, noise_diag, conditions, weight
+    ):
+        # Diagonal: the instantaneous velocity matches the interpolant drift.
+        x_diag, target_diag = self.model.training_pair(
+            base, target, t_diag, noise_diag
+        )
+        diagonal = self.loss_fn(
+            self.model.average_velocity(x_diag, t_diag, t_diag, **conditions),
+            target_diag,
+        )
+        if weight == 0:
+            return diagonal, None
+
+        # Off-diagonal: self-distillation over random intervals s < u < t.
+        s, u, t = self._intervals(base.shape[0])
+        x, _ = self.model.training_pair(base, target, s, torch.randn_like(base))
+        path = self.model.make_brownian_path(x)
+        off_diagonal = self.off_diagonal_loss(
+            self.model, self.ema_model, self.loss_fn, x, s, u, t, path, conditions
+        )
+        return diagonal, off_diagonal
+
+    def _compute_unrolled_loss(self, batch, conditions):
+        base = batch["base"]
+        target = batch["target"]
+        batch_size = base.shape[0]
+        horizon_steps = getattr(self.model, "horizon_steps", 1)
+        num_blocks = self.unroll_steps
+        ensemble_size = self.unroll_ensemble_size
+        total_leads = num_blocks * horizon_steps
+
+        if total_leads == 1 and target.shape == base.shape:
+            targets_all = target.unsqueeze(-1)
+        else:
+            expected_shape = (*base.shape, total_leads)
+            if target.shape != expected_shape:
+                raise ValueError(
+                    f"Unrolled training (unroll_steps={num_blocks}, "
+                    f"horizon_steps={horizon_steps}) expects target with shape "
+                    f"{expected_shape}, got {tuple(target.shape)}."
+                )
+            targets_all = target
+
+        weight = self._current_off_diagonal_weight()
+        if weight == 0:  # diagonal-only phase
+            diag_target = self._slice_block_target(targets_all, 0, horizon_steps)
+            diagonal, _ = self._diagonal_and_off_diagonal(
+                base, diag_target, batch["t"], batch["noise"], conditions, weight=0.0
+            )
+            self.components = {
+                "diagonal_loss": diagonal.item(),
+                "off_diagonal_loss": 0.0,
+                "score_loss": 0.0,
+            }
+            return diagonal
+
+        # Differentiable M-member antithetic rollout over R = unroll_steps blocks.
+        x = base.repeat_interleave(ensemble_size, dim=0)
+        history = (
+            conditions["field_history"].repeat_interleave(ensemble_size, dim=0)
+            if "field_history" in conditions
+            else None
+        )
+        extra_conds = {
+            k: v.repeat_interleave(ensemble_size, dim=0)
+            for k, v in conditions.items()
+            if k != "field_history"
+        }
+
+        all_preds = []
+        boundary_states = []
+        boundary_histories = []
+        n_grid = self.unroll_nfe if horizon_steps == 1 else horizon_steps
+
+        for r in range(num_blocks):
+            times = torch.linspace(
+                0.0, 1.0, n_grid + 1, device=x.device, dtype=x.dtype
+            )
+            path = self._make_antithetic_path(
+                x, batch_size, ensemble_size, times[1:-1]
+            )
+
+            def run_block(cur_x, cur_hist=None, _path=path, _times=times):
+                next_x, next_hist, preds = self._rollout_block(
+                    cur_x, cur_hist, extra_conds, _path, _times
+                )
+                return (
+                    (next_x, preds)
+                    if next_hist is None
+                    else (next_x, next_hist, preds)
+                )
+
+            block_args = (x,) if history is None else (x, history)
+            result = (
+                checkpoint(run_block, *block_args, use_reentrant=False)
+                if torch.is_grad_enabled()
+                else run_block(*block_args)
+            )
+            if history is None:
+                x, block_preds = result
+            else:
+                x, history, block_preds = result
+
+            all_preds.append(block_preds)
+            if r < num_blocks - 1:
+                boundary_states.append(
+                    x.detach().reshape(batch_size, ensemble_size, *base.shape[1:])
+                )
+                if history is not None:
+                    boundary_histories.append(
+                        history.detach().reshape(
+                            batch_size,
+                            ensemble_size,
+                            *conditions["field_history"].shape[1:],
+                        )
+                    )
+
+        # Pathway A: diagonal + off-diagonal anchor on clean or detached rollout history.
+        use_gt = (num_blocks == 1) or (
+            torch.rand(()).item() < self.unroll_gt_prob
+        )
+        if use_gt:
+            pa_base = base
+            pa_conditions = conditions
+            pa_target = self._slice_block_target(targets_all, 0, horizon_steps)
+        else:
+            r_idx = int(torch.randint(1, num_blocks, ()).item())
+            m_idx = int(torch.randint(0, ensemble_size, ()).item())
+            if boundary_histories:
+                pa_hist = boundary_histories[r_idx - 1][:, m_idx]
+                pa_base = pa_hist[..., -1]
+                pa_conditions = {**conditions, "field_history": pa_hist}
+            else:
+                pa_base = boundary_states[r_idx - 1][:, m_idx]
+                pa_conditions = conditions
+            pa_target = self._slice_block_target(targets_all, r_idx, horizon_steps)
+
+        diagonal, off_diagonal = self._diagonal_and_off_diagonal(
+            pa_base, pa_target, batch["t"], batch["noise"], pa_conditions, weight
+        )
+
+        # Pathway B: Cross-pair unbiased Energy Score averaged uniformly across all leads.
+        preds_all = torch.cat(all_preds, dim=-1).reshape(
+            batch_size, ensemble_size, *base.shape[1:], total_leads
+        )
+        score_loss = (
+            sum(
+                cross_pair_energy_score(preds_all[..., lead], targets_all[..., lead])
+                for lead in range(total_leads)
+            )
+            / total_leads
+        )
+
+        self.components = {
+            "diagonal_loss": diagonal.item(),
+            "off_diagonal_loss": off_diagonal.item(),
+            "score_loss": score_loss.item(),
+        }
+        return (
+            diagonal
+            + weight * off_diagonal
+            + weight * self.unroll_score_weight * score_loss
+        )
+
     def _compute_loss(self, batch):
         conditions = {
             k: batch[k]
             for k in ("field_history", "field_cond", "pars_cond")
             if k in batch
         }
-
-        # Diagonal: the instantaneous velocity matches the interpolant drift.
-        x_diag, target_diag = self.model.training_pair(
-            batch["base"], batch["target"], batch["t"], batch["noise"]
-        )
-        diagonal = self.loss_fn(
-            self.model.average_velocity(x_diag, batch["t"], batch["t"], **conditions),
-            target_diag,
-        )
+        if self.unroll_steps > 0:
+            return self._compute_unrolled_loss(batch, conditions)
 
         weight = self._current_off_diagonal_weight()
+        diagonal, off_diagonal = self._diagonal_and_off_diagonal(
+            batch["base"],
+            batch["target"],
+            batch["t"],
+            batch["noise"],
+            conditions,
+            weight,
+        )
         if weight == 0:  # diagonal-only phase
             self.components = {"diagonal_loss": diagonal.item(), "off_diagonal_loss": 0.0}
             return diagonal
-
-        # Off-diagonal: self-distillation over random intervals s < u < t.
-        s, u, t = self._intervals(batch["base"].shape[0])
-        x, _ = self.model.training_pair(
-            batch["base"], batch["target"], s, torch.randn_like(batch["base"])
-        )
-        path = self.model.make_brownian_path(x)
-        off_diagonal = self.off_diagonal_loss(
-            self.model, self.ema_model, self.loss_fn, x, s, u, t, path, conditions
-        )
 
         self.components = {
             "diagonal_loss": diagonal.item(),
